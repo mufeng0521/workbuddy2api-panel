@@ -383,28 +383,90 @@ setTimeout(() => {
 }, 0);
 
 /* ── 账号池 ───────────────────────────────────────────────────────── */
+/* ── 账号池筛选：搜索（昵称 / UID / 备注）+ 状态 + 域 ─────────────────
+   状态口径与卡片左色条一致：ok=可用、cool=冷却中（含熔断/连败降权/积分冷却）、
+   paused=已暂停选号、disabled=已禁用。筛选只影响渲染，不碰任何池状态。 */
+const accFilter = { q: '', state: '', realm: '' };
+function accCoolOf(s) {
+  const bl = (new Date(s.breaker_until || 0) - Date.now()) / 1000;
+  const dg = (new Date(s.degrade_until || 0) - Date.now()) / 1000;
+  return { bl, dg, cool: Math.max(s.cool_remaining_sec || 0, bl > 0 ? bl : 0, dg > 0 ? dg : 0) };
+}
+function accStateOf(s, cool) {
+  if (s.disabled) return 'disabled';
+  if (s.paused) return 'paused';
+  return cool > 0 ? 'cool' : 'ok';
+}
+function accMatch(s) {
+  const f = accFilter;
+  if (f.state && accStateOf(s, accCoolOf(s).cool) !== f.state) return false;
+  if (f.realm && (s.realm === 'global' ? 'global' : 'cn') !== f.realm) return false;
+  const q = f.q.trim().toLowerCase();
+  if (!q) return true;
+  return [s.nickname || '', s.uid || '', remarkOf(s.uid) || ''].join(' ').toLowerCase().includes(q);
+}
+function accFilterActive() { return !!(accFilter.q.trim() || accFilter.state || accFilter.realm); }
+function accFilterReset() {
+  accFilter.q = ''; accFilter.state = ''; accFilter.realm = '';
+  if ($('accQ')) $('accQ').value = '';
+  renderAccounts((overviewData && overviewData.accounts) || []);
+}
+// accSyncChips 把筛选状态与各类计数同步到胶囊按钮上（计数按全量算，
+// 筛选中也照常显示「冷却 2 / 暂停 1」——否则用户看不出自己筛掉了什么）。
+function accSyncChips(counts) {
+  const box = $('accStateChips');
+  if (box && box.querySelectorAll) {
+    box.querySelectorAll('[data-st]').forEach(b => {
+      const k = b.dataset.st || '';
+      b.classList.toggle('on', k === accFilter.state);
+      const cnt = b.querySelector('.cnt');
+      if (cnt && counts) cnt.textContent = counts[k] == null ? 0 : counts[k];
+    });
+  }
+  const rb = $('accRealmChips');
+  if (rb && rb.querySelectorAll) {
+    rb.querySelectorAll('[data-rm]').forEach(b => b.classList.toggle('on', (b.dataset.rm || '') === accFilter.realm));
+  }
+}
+
+/* 账号池卡片：一张卡 = 一个号，分四段——身份 / 积分 / 指标+用量 / 操作。
+   状态语义与表格版一致：左边缘色条 ok=可用 / warn=冷却·暂停 / bad=禁用。
+   卡片化只为可读性，字段与按钮语义逐项保持原样（含企业版无签到/任务的分支）。 */
 function renderAccounts(list) {
   const tb = $('accBody');
+  const shown = list.filter(accMatch);
+  const counts = { '': list.length, ok: 0, cool: 0, paused: 0, disabled: 0 };
+  for (const s of list) counts[accStateOf(s, accCoolOf(s).cool)]++;
+  accSyncChips(counts);
+  const noteEl = $('accFilterNote');
+  if (noteEl) {
+    noteEl.textContent = accFilterActive()
+      ? '筛选 ' + shown.length + ' / ' + list.length + ' 个'
+      : '共 ' + list.length + ' 个';
+  }
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="9"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 WorkBuddy 账号</div></td></tr>';
+    tb.innerHTML = '<div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 WorkBuddy 账号</div>';
+    return;
+  }
+  if (!shown.length) {
+    tb.innerHTML = '<div class="empty"><div class="big">没有符合条件的账号</div>换个关键词或状态试试，池内共 ' + list.length + ' 个账号' +
+      '<div style="margin-top:10px"><button class="xs" data-acc-reset>清空筛选</button></div></div>';
     return;
   }
   // 有总额度（credits_total）→ 进度条按自身 剩余/总额 百分比；旧数据无总额 → 退回池内最高=100%
-  const maxCred = Math.max(1, ...list.map(s => s.credits || 0));
-  tb.innerHTML = list.map(s => {
-    const bl = (new Date(s.breaker_until || 0) - Date.now()) / 1000;
-    const dg = (new Date(s.degrade_until || 0) - Date.now()) / 1000;
-    const cool = Math.max(s.cool_remaining_sec || 0, bl > 0 ? bl : 0, dg > 0 ? dg : 0);
+  const maxCred = Math.max(1, ...shown.map(s => s.credits || 0));
+  tb.innerHTML = shown.map(s => {
+    const { bl, dg, cool } = accCoolOf(s);
     let cls = '', tag;
     if (s.disabled) { cls = 'off'; tag = '<span class="tag bad">已禁用</span>'; }
-    else if (s.paused) { cls = 'off'; tag = '<span class="tag warn">已暂停选号</span>'; }
+    else if (s.paused) { cls = 'cool'; tag = '<span class="tag warn">已暂停选号</span>'; }
     else if (cool > 0) {
       cls = 'cool';
       const kind = bl > Math.max(s.cool_remaining_sec || 0, dg > 0 ? dg : 0) ? '熔断'
         : (dg > (s.cool_remaining_sec || 0) ? '连败降权' : (s.cool_kind === 'hard_credit' ? '积分冷却' : '限流冷却'));
       tag = '<span class="tag warn">' + kind + ' · ' + dur(cool) + '</span>';
-    } else tag = '<span class="tag ok">可用</span>' + (s.in_flight ? '' : '');
-    const note = s.reason ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' + esc(s.reason) + '</div>' : '';
+    } else tag = '<span class="tag ok">可用</span>';
+    const note = s.reason ? '<div class="hint">' + esc(s.reason) + '</div>' : '';
     const rateLimits = rateLimitRowsHtml(s.rate_limited_models, Date.now());
     const short = s.uid.length > 16 ? s.uid.slice(0, 16) + '…' : s.uid;
     // 企业版不限量：上游 limitNum == -1，网关以 credits_total=-1 透出（见 upstream
@@ -429,6 +491,31 @@ function renderAccounts(list) {
       credTip += '\n实测单价（credits/1K）：\n' + costs.map(c =>
         '  ' + c.model + '：' + (c.cost_per_1k <= 0 ? '免费' : c.cost_per_1k)).join('\n');
     }
+    // 今日积分：来自积分变动账本（每次真实查到余额与上次比对留痕），后端按本地日历日
+    // 汇总成 uid → {in,out}；今天没动过的账号不在表里 → 不渲染这一行，避免噪声。
+    // 悬停明细来自用量账本（逐请求 usage.credit），按模型聚合——它和余额口径的「消耗」
+    // 是两个观测量，所以 tooltip 里显式标注口径，不假装能精确对账。
+    const today = ((overviewData && overviewData.credit_today) || {})[s.uid];
+    const byModel = ((overviewData && overviewData.credit_models_today) || {})[s.uid] || {};
+    const modelRows = Object.keys(byModel)
+      .map(m => [m, Number(byModel[m]) || 0])
+      .filter(r => r[1] > 0)
+      .sort((a, b) => b[1] - a[1]);
+    const tip = [];
+    if (today && (today.in || 0) > 0) tip.push('今日获得 +' + today.in + '（签到 / 任务 / 补偿等，非模型消耗）');
+    if (modelRows.length) {
+      tip.push('今日消耗按模型（上游 credit 口径）：');
+      modelRows.slice(0, 8).forEach(r => tip.push('  ' + r[0] + '：' + (Math.round(r[1] * 10) / 10)));
+      if (modelRows.length > 8) tip.push('  …另有 ' + (modelRows.length - 8) + ' 个模型');
+    }
+    const showToday = !!today || modelRows.length > 0;
+    const todayHtml = showToday
+      ? '<div class="ac-today" title="' + esc(tip.join('\n')) + '">' +
+          ((today && (today.in || 0) > 0) ? '<span class="in">获得 <b>+' + today.in + '</b></span>' : '') +
+          ((today && (today.out || 0) > 0) ? '<span class="out">消耗 <b>' + today.out + '</b></span>' : '') +
+          (modelRows.length ? '<span class="hint">按模型 ↗</span>' : '') +
+        '</div>'
+      : '';
     const frozen = s.disabled || cool > 0;
     const tu = s.token_usage || {};
     const req = tu.request_count || 0;
@@ -437,47 +524,85 @@ function renderAccounts(list) {
     const latency = formatLatency(tu.last_latency_ms);
     const rate = formatRate(tu.last_tokens_per_second);
     const usageTitle = '最近一次：' + req + ' 次 / ' + totalTok + ' / 延迟 ' + latency + ' / ' + rate;
-    return '<tr class="' + cls + '" title="uid: ' + esc(s.uid) + '">' +
-      '<td class="mark" aria-hidden="true"><i></i></td>' +
-      '<td class="who"><div class="nm">' + remarkName(s.uid, s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + (s.realm === 'global' ? ' <span class="realm-tag">国际版</span>' : '') + (s.enterprise ? ' <span class="realm-tag">企业版</span>' : '') + '</div><div class="id">' + esc(short) + '</div></td>' +
-      '<td>' + tag + note + rateLimits + '</td>' +
-      '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
-      '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
-      '<td class="num">' + (s.in_flight || 0) + '</td>' +
-      '<td class="num usage-cell" title="' + esc(usageTitle) + '"><span class="usage-line" aria-label="' + esc(usageTitle) + '">' +
-        '<span class="usage-item usage-count"><b>' + req + '</b><em>次</em></span>' +
-        '<span class="usage-item usage-total"><b>' + totalTok + '</b>' + totalTokUnit + '</span>' +
-        '<span class="usage-item usage-latency"><b>' + latency + '</b></span>' +
-        '<span class="usage-item usage-rate"><b>' + rate + '</b></span>' +
-      '</span></td>' +
-      '<td class="num" style="color:var(--ink-3)">' + ago(s.last_success) + '</td>' +
-      '<td class="acts">' +
-        // 企业版无个人成长体系（签到 400「企业账号不支持该操作」/ 成长任务 403）：
-        // 不渲染「签到」「任务」按钮，只留「额度」——点它走 /balance，企业额度由
-        // upstream 的 get-enterprise-user-usage 口径填充。
-        (s.enterprise ? '' :
-          '<button class="xs ghost" data-a="checkin" data-u="' + esc(s.uid) + '"' + (s.checkin_done ? ' title="今日已签到；点击可重新签到并刷新余额"' : '') + '>' + (s.checkin_done ? '已签' : '签到') + '</button>') +
-        '<button class="xs ghost" data-a="balance" data-u="' + esc(s.uid) + '"' + (s.enterprise ? ' title="刷新企业版已分配额度（上游 get-enterprise-user-usage）"' : '') + '>' + (s.enterprise ? '额度' : '余额') + '</button>' +
-        (s.enterprise ? '' :
-          '<button class="xs ghost" data-a="tasks" data-u="' + esc(s.uid) + '">任务</button>') +
-        (frozen ? '<button class="xs primary" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
-                : (s.paused ? '<button class="xs primary" data-a="resume" data-u="' + esc(s.uid) + '">恢复选号</button>'
-                            : '<button class="xs ghost" data-a="pause" data-u="' + esc(s.uid) + '" title="' + (s.enterprise ? '退出选号，但照常保活 / 刷新额度' : '退出选号，但照常签到 / 活跃上报 / 保活 / 刷新余额') + '">暂停选号</button>')) +
-        (s.disabled ? '' : '<button class="xs ghost" data-a="disable" data-u="' + esc(s.uid) + '">禁用</button>') +
-        '<button class="xs ghost danger" data-a="remove" data-u="' + esc(s.uid) + '">移除</button>' +
-      '</td></tr>';
+    const usage = '<div class="ac-usage" title="' + esc(usageTitle) + '">' +
+      '<span class="usage-item usage-count"><b>' + req + '</b><em>次</em></span>' +
+      '<span class="usage-item usage-total"><b>' + totalTok + '</b>' + totalTokUnit + '</span>' +
+      '<span class="usage-item usage-latency"><b>' + latency + '</b></span>' +
+      '<span class="usage-item usage-rate"><b>' + rate + '</b></span>' +
+      '</div>';
+    // 企业版无个人成长体系（签到 400「企业账号不支持该操作」/ 成长任务 403）：
+    // 不渲染「签到」「任务」按钮，只留「额度」——点它走 /balance，企业额度由
+    // upstream 的 get-enterprise-user-usage 口径填充。
+    const acts = '<div class="ac-acts">' +
+      (s.enterprise ? '' :
+        '<button class="xs ghost" data-a="checkin" data-u="' + esc(s.uid) + '"' + (s.checkin_done ? ' title="今日已签到；点击可重新签到并刷新余额"' : '') + '>' + (s.checkin_done ? '已签' : '签到') + '</button>') +
+      '<button class="xs ghost" data-a="balance" data-u="' + esc(s.uid) + '"' + (s.enterprise ? ' title="刷新企业版已分配额度（上游 get-enterprise-user-usage）"' : '') + '>' + (s.enterprise ? '额度' : '余额') + '</button>' +
+      (s.enterprise ? '' :
+        '<button class="xs ghost" data-a="tasks" data-u="' + esc(s.uid) + '">任务</button>') +
+      (frozen ? '<button class="xs primary" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
+              : (s.paused ? '<button class="xs primary" data-a="resume" data-u="' + esc(s.uid) + '">恢复选号</button>'
+                          : '<button class="xs ghost" data-a="pause" data-u="' + esc(s.uid) + '" title="' + (s.enterprise ? '退出选号，但照常保活 / 刷新额度' : '退出选号，但照常签到 / 活跃上报 / 保活 / 刷新余额') + '">暂停选号</button>')) +
+      (s.disabled ? '' : '<button class="xs ghost" data-a="disable" data-u="' + esc(s.uid) + '">禁用</button>') +
+      '<button class="xs ghost danger" data-a="remove" data-u="' + esc(s.uid) + '">移除</button>' +
+      '</div>';
+    return '<article class="acc-card' + (cls ? ' ' + cls : '') + '" title="uid: ' + esc(s.uid) + '">' +
+      '<div class="ac-head">' +
+        '<div class="ac-who">' +
+          '<div class="ac-name">' + remarkName(s.uid, s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') +
+            (s.realm === 'global' ? '<span class="realm-tag">国际版</span>' : '') +
+            (s.enterprise ? '<span class="realm-tag">企业版</span>' : '') +
+          '</div>' +
+          '<div class="ac-uid">' + esc(short) + '</div>' +
+        '</div>' +
+        '<div class="ac-status">' + tag + note + '</div>' +
+      '</div>' +
+      '<div class="ac-cred" title="' + esc(credTip) + '"><span class="n">' + cred + '</span><span class="lbl">积分</span></div>' +
+      '<div class="ac-bar"><i style="width:' + pct + '%"></i></div>' +
+      todayHtml +
+      '<div class="ac-stats">' +
+        '<span>成功 <b>' + (s.success_count || 0) + '</b></span>' +
+        '<span class="bad">失败 <b>' + (s.err_total || 0) + '</b></span>' +
+        '<span>在途 <b>' + (s.in_flight || 0) + '</b></span>' +
+        '<span class="mute">最近成功 ' + ago(s.last_success) + '</span>' +
+      '</div>' +
+      usage +
+      rateLimits +
+      acts +
+      '</article>';
   }).join('');
 }
 
 // renderModelLocks 模型锁池：哪些模型不能用、锁了几个号、还要锁多久。
 // 后端 model_locks 已按「整池不可用 → 没号可用 → 部分限流」排好序，这里只做展示。
+/* 目录外模型（客户端点名了网关不提供的模型）：不进限流主表——它们不是限流、
+   也永远等不到解锁，混在真限流里只会误导；收成表下一行次要提示。 */
+function renderOffCatalog(rows) {
+  const box = $('mlOff');
+  const list = $('mlOffList');
+  const note = $('mlOffNote');
+  if (!box || !list) return;
+  if (!rows || !rows.length) { box.hidden = true; list.innerHTML = ''; return; }
+  box.hidden = false;
+  const names = Array.from(new Set(rows.map(r => r.model)));
+  if (note) note.textContent = names.length + ' 个模型不在网关目录里（点名请求直接 400，不会打到上游）';
+  list.innerHTML = rows.map(r => {
+    const tip = (r.reason || '') + ' · 锁定 ' + (r.locked || 0) + '/' + (r.total || 0) + ' 个号';
+    return '<span class="offchip" title="' + esc(tip) + '">' + esc(r.model) +
+      '<em>' + (r.realm === 'global' ? '国际' : '国内') + '</em></span>';
+  }).join('');
+}
+
 function renderModelLocks(rows) {
   const tb = $('mlBody');
   if (!tb) return;
   const note = $('mlNote');
-  if (!rows || !rows.length) {
+  const all = rows || [];
+  const off = all.filter(r => r.off_catalog);
+  const main = all.filter(r => !r.off_catalog);
+  renderOffCatalog(off);
+  if (!main.length) {
     tb.innerHTML = '<tr><td colspan="8"><div class="empty">当前没有模型级限流 —— 所有模型均可选</div></td></tr>';
-    if (note) note.textContent = '';
+    if (note) note.textContent = off.length ? '另有 ' + off.length + ' 个目录外模型' : '';
     return;
   }
   const STATE = { locked: ['bad', '整池不可用'], starved: ['warn', '没号可用'], partial: ['warn', '部分限流'] };
@@ -485,7 +610,7 @@ function renderModelLocks(rows) {
     const ms = parseAPITime(iso);
     return ms ? dur(Math.max(0, Math.round((ms - Date.now()) / 1000))) : '—';
   };
-  tb.innerHTML = rows.map(r => {
+  tb.innerHTML = main.map(r => {
     const st = STATE[r.state] || ['mute', r.state || '—'];
     const realm = r.realm === 'global' ? '国际版' : '国内版';
     return '<tr>' +
@@ -500,8 +625,8 @@ function renderModelLocks(rows) {
       '</tr>';
   }).join('');
   if (note) {
-    const bad = rows.filter(r => r.state === 'locked' || r.state === 'starved').length;
-    note.textContent = bad ? bad + ' 个模型整池不可用' : rows.length + ' 个模型部分限流';
+    const bad = main.filter(r => r.state === 'locked' || r.state === 'starved').length;
+    note.textContent = bad ? bad + ' 个模型整池不可用' : main.length + ' 个模型部分限流';
   }
 }
 
@@ -573,6 +698,24 @@ $('accBody').addEventListener('click', async ev => {
   } catch (e) { toast(e.message, 'err'); }
   finally { b.disabled = false; loadOverview(true); }
 });
+
+/* 筛选栏：输入 / 切换即重渲染——数据用最近一次 overview 快照，不发请求。 */
+function accRerender() { renderAccounts((overviewData && overviewData.accounts) || []); }
+if ($('accQ')) $('accQ').addEventListener('input', () => { accFilter.q = $('accQ').value; accRerender(); });
+if ($('accStateChips')) $('accStateChips').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-st]');
+  if (!b) return;
+  accFilter.state = b.dataset.st || '';
+  accRerender();
+});
+if ($('accRealmChips')) $('accRealmChips').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-rm]');
+  if (!b) return;
+  accFilter.realm = b.dataset.rm || '';
+  accRerender();
+});
+// 空筛选态里的「清空筛选」：走同一套委托，不新增 data-a 分支（否则会落进账号动作 switch）
+$('accBody').addEventListener('click', ev => { if (ev.target.closest('[data-acc-reset]')) accFilterReset(); });
 
 $('btnCheckinAll').onclick = async () => {
   try { await api('checkin_all', { method: 'POST' }); toast('全部签到已开始，结果见日志', 'ok'); }

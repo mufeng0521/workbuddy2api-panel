@@ -273,6 +273,11 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"paused":          paused,
 		"in_flight_full":  inFlightFull,
 		"accounts":        p.cfg.Pool.List(),
+		// credit_today 每个账号「今天」的获取/消耗积分汇总（uid → {in,out}）。
+		// 数据源 = 积分变动账本（每次真实查到余额与上次比对留痕），零值账号不出现。
+		"credit_today": p.creditToday(),
+		// credit_models_today 今日消耗的按模型明细（uid → {model: credit}），供卡片悬停。
+		"credit_models_today": p.creditModelsToday(),
 		// model_locks 模型级限流全清单（哪些模型不能用、锁了几个号、还要锁多久）：
 		// 与 accounts 的账号池视图互补，前端「模型锁池」表直接渲染。无锁时为 null。
 		"model_locks": p.cfg.Pool.ModelLockView(),
@@ -281,6 +286,29 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"balance_refresh_sec":    p.balanceRefreshSec(),
 		"balance_refreshed_at":   p.balanceRefreshedAt(),
 	})
+}
+
+// creditToday 汇总每个账号「今天」的获取/消耗积分（账本为空时返回 nil）。
+// 只读账本，不发任何上游请求；时区取进程本地时区（部署机 = CST）。
+func (p *Panel) creditToday() map[string]credithist.DayDelta {
+	if p.cfg.CreditHistory == nil {
+		return nil
+	}
+	rows := p.cfg.CreditHistory.TodayByUID(time.Now())
+	if len(rows) == 0 {
+		return nil
+	}
+	return rows
+}
+
+// creditModelsToday 今日每个账号按模型的积分消耗（上游 usage.credit 口径）。
+// 与 creditToday 的「余额口径消耗」是两个观测量：一个来自逐请求 credit，
+// 一个来自余额差值——面板把明细标成「按模型」以免读者误当成精确对账。
+func (p *Panel) creditModelsToday() map[string]map[string]float64 {
+	if p.cfg.Usage == nil {
+		return nil
+	}
+	return p.cfg.Usage.CreditByAccountModelToday(time.Now())
 }
 
 // balanceRefreshSec 余额后台刷新间隔（秒）；无调度器/未开启时为 0。

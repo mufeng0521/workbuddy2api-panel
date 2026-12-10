@@ -117,18 +117,12 @@
   .acc .acts { grid-column: 1 / -1; display: flex; gap: 5px; }
   .acc .acts button { flex: 1 1 0; min-width: 0; padding: 5px 2px; font-size: 11.5px; white-space: nowrap; border-radius: 8px; }
 
-  /* 账号卡：① 标题/ID + 状态 ② 积分细条+积分+成功失败+在途 ③ 用量标签+最近成功 ④ 按钮 */
-  #accBody tr > .who { grid-column: 1 / 9; }
-  #accBody tr > td:nth-child(3) { grid-column: 9 / 13; flex-direction: column; align-items: flex-end; gap: 1px; }
-  #accBody tr > td:nth-child(3)::before { content: none; }
-  #accBody tr > td:nth-child(3) .hint { font-size: 9.5px; margin-top: 0; text-align: right; }
-  #accBody tr > .cred { grid-column: 1 / 7; gap: 5px; }
-  #accBody tr > .cred .n { font-size: 10.5px; }
-  #accBody tr > td:nth-child(5) { grid-column: 7 / 10; }
-  #accBody tr > td:nth-child(6) { grid-column: 10 / 13; }
-  #accBody tr > td:nth-child(8) { grid-column: 1 / 4; order: 1; }
-  #accBody tr > .usage-cell { grid-column: 4 / 13; order: 2; }
-  #accBody tr > .acts { order: 3; }
+  /* 账号卡（v1.14 卡片式账号池）：桌面端本就是一行多张的网格，窄屏只需降成单列
+     并收紧留白——不再走上面「表格转卡片」那套 td 定位，那套只服务剩余的表格。 */
+  .acc-cards { grid-template-columns: 1fr; gap: 9px; padding: 10px; }
+  .acc-card { padding: 10px 11px 9px 13px; gap: 7px; border-radius: 11px; }
+  .ac-cred .n { font-size: 16px; }
+  .ac-acts button { flex: 1 1 0; padding: 5px 2px; font-size: 11.5px; border-radius: 8px; }
 
   /* 模型锁池（v1.12.0 新增，8 列）：模型 / 域 / 状态 / 可选·总数 / 锁定账号 / 最早解锁 / 全池解锁 / 原因 */
   #mlBody tr > td:nth-child(1) { grid-column: 1 / 9; }

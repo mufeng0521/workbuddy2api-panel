@@ -709,10 +709,15 @@ func (p *Pool) rateLimitedModelsLocked(e *entry, now time.Time) []RateLimitedMod
 	for _, m := range models {
 		mc := e.modelCooldowns[m]
 		if !mc.Until.IsZero() && now.Before(mc.Until) {
-			kind := "rate_limit"
+			// 11102 负缓存（model_unavailable）不进账号卡：它是「这个号没有这个模型」
+			// 的路由细节，不是运维要看的「这个号此刻被限流」。全池视角在「模型锁池」
+			// 表（ModelLockView 直接读 modelCooldowns，不受此处影响）；卡片只留真实
+			// 限流（6004）。否则一个网关根本不提供的模型名（ds-flash 实案）会在每张
+			// 卡上挂一串「预计 N 后重试」的假状态。
 			if strings.HasPrefix(mc.Reason, "11102") {
-				kind = "model_unavailable"
+				continue
 			}
+			kind := "rate_limit"
 			row := RateLimitedModel{
 				Model:  m,
 				Kind:   kind,

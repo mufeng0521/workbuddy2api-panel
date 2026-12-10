@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // 首次见到账号只建基线：把历史余额误报成「刚获得」是最刺眼的错误，
@@ -177,5 +178,37 @@ func TestConcurrentObserve(t *testing.T) {
 		if v := l2.snapshot[fmt.Sprintf("u%d", i)]; v != 300 {
 			t.Fatalf("u%d 快照应为 300，得到 %d", i, v)
 		}
+	}
+}
+
+// TodayByUID 按日历日汇总每个账号的获取/消耗：跨天的流水不能算进今天，
+// 同一账号的正负流水分别累加，没有流水的账号不出现（面板据此不渲染该行）。
+func TestTodayByUID(t *testing.T) {
+	l := New("", 100)
+	now := time.Now()
+	y, m, d := now.Date()
+	midnight := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	l.mu.Lock()
+	l.entries = []Entry{
+		{Time: midnight.Add(-time.Minute), UID: "u1", Delta: 999},  // 昨天，必须忽略
+		{Time: midnight.Add(time.Minute), UID: "u1", Delta: 120},   // 今天获取
+		{Time: midnight.Add(2 * time.Minute), UID: "u1", Delta: -30}, // 今天消耗
+		{Time: midnight.Add(3 * time.Minute), UID: "u2", Delta: -7},
+	}
+	l.mu.Unlock()
+
+	got := l.TodayByUID(now)
+	if got["u1"].In != 120 || got["u1"].Out != 30 {
+		t.Fatalf("u1 = %+v，期望 in=120 out=30", got["u1"])
+	}
+	if got["u2"].In != 0 || got["u2"].Out != 7 {
+		t.Fatalf("u2 = %+v，期望 in=0 out=7", got["u2"])
+	}
+	if _, ok := got["u3"]; ok {
+		t.Fatal("没有流水的账号不应出现")
+	}
+	// 昨天的流水不能漏进来
+	if got["u1"].In > 120 {
+		t.Fatalf("跨天流水被计入: %+v", got["u1"])
 	}
 }

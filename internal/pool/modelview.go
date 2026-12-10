@@ -38,6 +38,10 @@ type ModelLockRow struct {
 	FullyUnlockAt time.Time `json:"fully_unlock_at"`
 	// Reason 该模型被锁的原因（取最早解锁账号的上游原文）。
 	Reason string `json:"reason,omitempty"`
+	// OffCatalog 该模型不在网关对外目录里（客户端点名了一个不存在的模型）。
+	// 面板据此把它从「模型锁池」主表挪到次要提示区：它既不是限流、也永远等不到解锁，
+	// 混在真限流里只会误导运维（ds-flash 实案）。
+	OffCatalog bool `json:"off_catalog,omitempty"`
 }
 
 // ModelLockView 汇总当前所有「有未过期模型级限流」的 (域, 模型)，按不可用优先排序。
@@ -111,6 +115,7 @@ func (p *Pool) ModelLockView() []ModelLockRow {
 			UnlockAt:      a.unlockAt,
 			FullyUnlockAt: a.fullyAt,
 			Reason:        a.reason,
+			OffCatalog:    p.modelKnownOf != nil && !p.modelKnownOf(realm, model),
 		}
 		for _, e := range p.byUID {
 			if e.a.Realm() != realm {

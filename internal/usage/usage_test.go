@@ -353,3 +353,31 @@ func TestCacheTokensPersistRoundtrip(t *testing.T) {
 		t.Fatalf("恢复后 cache_hit_rate=%v want 75", snap.CreditByModel[0].CacheHitRate)
 	}
 }
+
+// CreditByAccountModelToday 只汇总今天的桶、按账号×模型累加 credit：
+// 跨天的桶不能漏进来，已折叠的"今天"日桶必须算进来（否则早期时段会凭空消失）。
+func TestCreditByAccountModelToday(t *testing.T) {
+	r := New("")
+	now := time.Now()
+	y, m, d := now.Date()
+	midnight := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	todayHour := "h:" + now.Format(hourLayout)
+	todayDay := "d:" + now.Format(dayLayout)
+	yesterday := "d:" + midnight.AddDate(0, 0, -1).Format(dayLayout)
+
+	r.buckets[todayHour+"|cn|u1|glm-5.3|"] = &bucket{Scope: todayHour, Realm: "cn", UID: "u1", Model: "glm-5.3", CR: 10}
+	r.buckets[todayDay+"|cn|u1|deepseek-v4.1-flash|"] = &bucket{Scope: todayDay, Realm: "cn", UID: "u1", Model: "deepseek-v4.1-flash", CR: 5}
+	r.buckets[todayHour+"|cn|u1|glm-5.3|x"] = &bucket{Scope: todayHour, Realm: "cn", UID: "u1", Model: "glm-5.3", CR: 2.5}
+	r.buckets[yesterday+"|cn|u1|glm-5.3|"] = &bucket{Scope: yesterday, Realm: "cn", UID: "u1", Model: "glm-5.3", CR: 999}
+
+	got := r.CreditByAccountModelToday(now)
+	if got["u1"]["glm-5.3"] != 12.5 {
+		t.Fatalf("glm-5.3 = %v，期望 12.5（含同模型不同倍率的两桶）", got["u1"]["glm-5.3"])
+	}
+	if got["u1"]["deepseek-v4.1-flash"] != 5 {
+		t.Fatalf("deepseek = %v，期望 5（日桶也要算进来）", got["u1"]["deepseek-v4.1-flash"])
+	}
+	if _, ok := got["u2"]; ok {
+		t.Fatal("没有消耗的账号不应出现")
+	}
+}

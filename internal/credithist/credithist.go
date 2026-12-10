@@ -100,6 +100,44 @@ func (l *Ledger) load() {
 		len(l.entries), len(l.snapshot), l.path)
 }
 
+// DayDelta 单个账号「今天」的积分变动汇总：In = 获取（正向 Delta 之和），
+// Out = 消耗（负向 Delta 的绝对值之和）。两者都按日历日切，不受观察次数影响。
+type DayDelta struct {
+	In  int64 `json:"in"`
+	Out int64 `json:"out"`
+}
+
+// TodayByUID 汇总 now 所在时区当天 00:00 起每个账号的获取/消耗。
+// 账本按时间升序存储，从尾部倒扫到前一天即止；无流水的账号不出现（零值不上报，
+// 面板据此决定「今天没动过」不显示该行）。
+func (l *Ledger) TodayByUID(now time.Time) map[string]DayDelta {
+	if l == nil {
+		return nil
+	}
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[string]DayDelta)
+	for i := len(l.entries) - 1; i >= 0; i-- {
+		e := l.entries[i]
+		if e.Time.Before(start) {
+			break
+		}
+		if e.UID == "" || e.Delta == 0 {
+			continue
+		}
+		cur := out[e.UID]
+		if e.Delta > 0 {
+			cur.In += e.Delta
+		} else {
+			cur.Out += -e.Delta
+		}
+		out[e.UID] = cur
+	}
+	return out
+}
+
 // Observe 记录一次真实查到的余额（uid + 余额绝对值）。
 //
 // 语义：

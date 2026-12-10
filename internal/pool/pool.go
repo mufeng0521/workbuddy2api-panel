@@ -59,6 +59,9 @@ type Pool struct {
 	// 循环依赖与分层破坏），nil 时倍率兜底不生效（退化为仅本地台账判定）。
 	// 仅在持 p.mu 时由 floorBlockedForModel 调用；回调不得反向调用 Pool 方法。
 	modelRateOf func(realm, model string) string
+	// modelKnownOf 判断模型是否在对外目录里（main 用 server.Handler.ModelKnown 装配）。
+	// 供「模型锁池」区分「真限流」与「网关根本不提供的模型名」；nil = 一律视为已知。
+	modelKnownOf func(realm, model string) bool
 	// 加权路由的闲置补偿调优（SetWeights 注入；默认值见 defaultIdle*）。
 	idleWeightPerHour float64
 	idleWeightMax     float64
@@ -274,6 +277,14 @@ func (p *Pool) SetModelRateOf(fn func(realm, model string) string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.modelRateOf = fn
+}
+
+// SetModelKnownOf 注入「模型是否在对外目录里」的判据（nil = 一律视为已知）。
+// 只影响展示（模型锁池的 off_catalog 标记），不参与选号与惩罚。
+func (p *Pool) SetModelKnownOf(fn func(realm, model string) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.modelKnownOf = fn
 }
 
 // SetMaxInFlight 注入单账号最大在途请求数；0 = 不限。负值保留原值。

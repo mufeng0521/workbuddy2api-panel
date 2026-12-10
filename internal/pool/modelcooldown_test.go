@@ -307,14 +307,33 @@ func TestModelRateLimitAuditDoesNotAffectRouting(t *testing.T) {
 	}
 }
 
-// 11102 与 6004 共用台账但必须输出不同 kind。
+// 11102 负缓存**不进账号卡台账**（RateLimitedModels），但必须在「模型锁池」视图里
+// 仍然可见——卡片只留真实限流（6004），路由细节交给 ModelLockView。
+// 背景（ds-flash 实案）：一个网关根本不提供的模型名，会让整池每个号都吃一条 11102，
+// 于是每张卡上都挂一串「预计 N 后重试」的假状态，把真正的限流淹掉。
 func TestRateLimitedModelKindModelUnavailable(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "u1"})
 	p.BlockModelBackoff("u1", "missing-model", "11102 model unavailable")
 	st, _ := p.Status("u1")
-	if len(st.RateLimitedModels) != 1 || st.RateLimitedModels[0].Kind != "model_unavailable" {
-		t.Fatalf("rows=%+v want model_unavailable", st.RateLimitedModels)
+	if len(st.RateLimitedModels) != 0 {
+		t.Fatalf("11102 不应出现在账号卡台账: %+v", st.RateLimitedModels)
+	}
+	found := false
+	for _, row := range p.ModelLockView() {
+		if row.Model == "missing-model" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("ModelLockView 应保留 11102 锁池行（卡片不显示 != 运维看不见）")
+	}
+	// 6004 真实限流仍要在卡片台账里出现，kind=rate_limit。
+	p.Add(&auth.Auth{UID: "u2"})
+	p.CooldownSoftForModel("u2", time.Minute, time.Now().Add(time.Hour), "glm-5.3", "6004 model rate limit")
+	st2, _ := p.Status("u2")
+	if len(st2.RateLimitedModels) != 1 || st2.RateLimitedModels[0].Kind != "rate_limit" {
+		t.Fatalf("6004 台账行丢失: %+v", st2.RateLimitedModels)
 	}
 }
 

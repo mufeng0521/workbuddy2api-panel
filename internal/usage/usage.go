@@ -225,6 +225,40 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 	r.dirty = true
 }
 
+// CreditByAccountModelToday 汇总「now 所在本地日历日」内每个账号按模型的积分消耗
+// （上游 usage.credit 口径，只统计明确带 credit 的样本）。
+// 供账号卡片的「今日消耗」悬停明细用：小时桶按整点入窗，已折叠的日桶按日起点入窗，
+// 因此今天的早期时段即使已 Rollup 也不会漏。
+func (r *Recorder) CreditByAccountModelToday(now time.Time) map[string]map[string]float64 {
+	if r == nil {
+		return nil
+	}
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]map[string]float64)
+	for _, b := range r.buckets {
+		if b == nil || b.UID == "" || b.CR == 0 {
+			continue
+		}
+		ts, ok := bucketTime(b.Scope)
+		if !ok || ts.Before(start) || ts.After(now) {
+			continue
+		}
+		models := out[b.UID]
+		if models == nil {
+			models = make(map[string]float64)
+			out[b.UID] = models
+		}
+		models[b.Model] += b.CR
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // Rollup 把超出 hourlyKeep 的小时桶折叠为日桶（按本地日历日）。
 // 幂等：同一小时反复折叠不会重复计数（先累加再删源桶）。
 func (r *Recorder) Rollup(now time.Time) {
