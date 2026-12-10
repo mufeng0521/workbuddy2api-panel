@@ -22,6 +22,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/promptsample"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -82,6 +83,11 @@ type Config struct {
 
 	// RequestLog 请求指标与脱敏 JSONL 归档（可选；nil = 不记录）。
 	RequestLog *reqlog.Recorder
+
+	// PromptSample 大前缀未命中采样器（可选；nil = 不采样）。默认关闭：开启后在
+	// 「整段未命中 + prompt ≥ 阈值」时把入站请求体截断落盘，供离线评估「压缩大前缀」
+	// 的收益（重复字节占比 / 开头动态段）。只读快照，不参与任何转发决策。
+	PromptSample *promptsample.Sampler
 
 	// RecordClientInfo 是否在请求日志里记录调用来源（客户端 IP / User-Agent）。
 	// 来自 logging.request_client_info（缺省 true）；关闭时 reqlog 事件的来源字段
@@ -483,6 +489,134 @@ func (h *Handler) modelList() []map[string]any {
 	return out
 }
 
+// knownModels 对外模型目录快照（按域），供「未知模型前置拒绝」使用。
+//
+// 只读快照、绝不在 chat 热路径上触发上游探测：快照由 warmModelCatalogAsync
+// 在后台刷新（数据源与 /v1/models 同一份，内部各有 10min / 1h 缓存）。快照不可用
+// 时判据一律放行——漏拦远好于误杀和给用户请求加延迟。
+var knownModels struct {
+	sync.RWMutex
+	cn, global     map[string]struct{}
+	cnAt, globalAt time.Time
+}
+
+// modelsWarm 目录刷新节流：最多每 30s 触发一次后台刷新。
+var modelsWarm struct {
+	sync.Mutex
+	at time.Time
+}
+
+// warmModelCatalogAsync 后台刷新目录快照（不阻塞调用方）。
+// ModelCatalogWarmup 由 cmd/server 置 true 打开后台目录刷新。默认关闭：
+// 单元测试共享包级 dynamicModelsCache，后台 goroutine 会污染断言，且测试不需要它。
+var ModelCatalogWarmup bool
+
+func (h *Handler) warmModelCatalogAsync() {
+	if !ModelCatalogWarmup {
+		return
+	}
+	c := &modelsWarm
+	c.Lock()
+	if time.Since(c.at) < 30*time.Second {
+		c.Unlock()
+		return
+	}
+	c.at = time.Now()
+	c.Unlock()
+	go h.refreshKnownModels()
+}
+
+// WarmModels 启动预热对外目录快照：不预热的话，重启后到第一个未知模型请求
+// 之前判据是关的（首请求走旧路径）。异步执行，不阻塞监听。
+func (h *Handler) WarmModels() {
+	h.warmModelCatalogAsync()
+}
+
+// refreshKnownModels 拉一次目录（modelList 内部有缓存）并落快照。
+func (h *Handler) refreshKnownModels() {
+	// 先触发一次目录拉取（内部 10min / 1h 缓存，重复调用不会真的重复打上游）。
+	// 少了这一步，重启后没人访问 /v1/models 时 dynamicModelsCache 一直是空的，
+	// 判据永远点不亮。
+	_ = h.modelList()
+	dynamicModelsCache.RLock()
+	ids, fetched := dynamicModelsCache.ids, dynamicModelsCache.fetched
+	dynamicModelsCache.RUnlock()
+	cnFresh := len(ids) > 0 && !fetched.IsZero() && time.Since(fetched) <= dynamicModelsTTL
+	cn := make(map[string]struct{}, len(ids))
+	if cnFresh {
+		for _, mi := range ids {
+			if mi.ID != "" {
+				cn[mi.ID] = struct{}{}
+			}
+		}
+	}
+	global := make(map[string]struct{})
+	globalFresh := false
+	if h.cfg.GlobalEnabled {
+		if names, acct := h.fetchGlobalModels(); acct != nil && len(names) > 0 {
+			for _, id := range names {
+				if id != "" {
+					global[id] = struct{}{}
+				}
+			}
+			globalFresh = true
+		}
+	}
+	c := &knownModels
+	c.Lock()
+	if cnFresh {
+		c.cn, c.cnAt = cn, fetched
+	}
+	if globalFresh {
+		c.global, c.globalAt = global, time.Now()
+	}
+	c.Unlock()
+}
+
+// ModelKnown 供 pool 判断模型是否在对外目录里（模型锁池的 off_catalog 标记用）。
+// 判据不完整/目录未就绪时返回 true（视为已知），与请求路径同一套 fail-open 口径。
+func (h *Handler) ModelKnown(realm, model string) bool {
+	return !h.rejectUnknownModel(realm, model, true)
+}
+
+// rejectUnknownModel 报告该模型是否**确定**不在对外目录里。
+//
+//   - 显式 cn:/global: 前缀：只认该域目录；
+//   - 裸名：可能跨域回退（issue #135），必须两个域都不在才算未知；
+//   - 判据不完整（该域目录还没拉到 / 已过期）→ 放行并后台补一次。
+func (h *Handler) rejectUnknownModel(realm, model string, explicit bool) bool {
+	if model == "" {
+		return false
+	}
+	c := &knownModels
+	c.RLock()
+	cn, global := c.cn, c.global
+	cnAt, globalAt := c.cnAt, c.globalAt
+	c.RUnlock()
+	cnOK := len(cn) > 0 && time.Since(cnAt) <= dynamicModelsTTL
+	globalOK := !h.cfg.GlobalEnabled || (len(global) > 0 && time.Since(globalAt) <= 2*dynamicModelsTTL)
+	if !cnOK || !globalOK {
+		h.warmModelCatalogAsync()
+		return false
+	}
+	switch {
+	case realm == "global" && explicit:
+		_, ok := global[model]
+		return !ok
+	case realm == "cn" && explicit:
+		_, ok := cn[model]
+		return !ok
+	}
+	// 裸名：两个域都不在才拒绝（跨域回退可能由另一域兜住）
+	if _, ok := cn[model]; ok {
+		return false
+	}
+	if _, ok := global[model]; ok {
+		return false
+	}
+	return true
+}
+
 // fetchGlobalModels 返回 global 模型名单（纯动态探测结果）及被探测账号。
 // 缓存/失败回落封在 upstream.FetchGlobalModels（内部 1h + 5min 负缓存）。
 // 本方法只负责"何时探测"：池中无 global 账号 → 空名单 + nil 账号（零上游调用）。
@@ -565,6 +699,37 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 	return dynamicModelsCache.ids
 }
 
+// sampleBigPrefixMiss 在大前缀整段未命中时落一条离线样本（默认关闭，见
+// internal/promptsample）。与 cacheMissSignal 的分工：那条是「可行动告警」，
+// 这条是「原始证据」——要回答的是「值不值得压缩、压缩率上限多少」，所以必须
+// 带请求体；判据只看 hit==0 + 阈值，不看模型此前是否命中过（冷前缀同样要采样）。
+//
+// body 为入站原始体（未经 prompt/model 改写）；采样只读快照，不影响转发与缓存。
+func (h *Handler) sampleBigPrefixMiss(r *http.Request, st *chatStat, body []byte, convID string, stream bool) {
+	s := h.cfg.PromptSample
+	if s == nil || !s.Wants(st.promptTokens, st.cacheHit) {
+		return
+	}
+	rid := ""
+	if tr := requestTraceFrom(r); tr != nil {
+		rid = tr.id
+	}
+	s.Record(promptsample.Record{
+		Time:             time.Now(),
+		RequestID:        rid,
+		Account:          logfmt.Truncate(st.uid, 8),
+		Model:            st.model,
+		Conversation:     logfmt.Truncate(convID, 8),
+		Stream:           stream,
+		PromptTokens:     st.promptTokens,
+		MissTokens:       st.cacheMiss,
+		CompletionTokens: st.completionTokens,
+		Credit:           st.credit,
+		Duration:         time.Since(st.start),
+		Body:             body,
+	})
+}
+
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
@@ -583,6 +748,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Model  string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &peek)
+	// 采样用的原始入站体：后续 prompt/model 改写会替换 body 变量（改写返回新切片，
+	// 原字节不受影响），而样本要的正是客户端原文。
+	rawBody := body
 
 	// 工具名名单：上游在没有 tools 的请求里会把工具调用吐成原生标记文本
 	// （见 upstream/dsml.go），修复层用它做严格判定。名单来自「本请求声明的 tools」
@@ -620,6 +788,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if _, hide := h.loadLive().HiddenModels[realm+":"+bareModel]; hide {
 		writeOpenAIErrorHint(w, http.StatusBadRequest, "model_unavailable",
 			"model is hidden by gateway configuration, try another model", "")
+		st.status = http.StatusBadRequest
+		st.outcome = reqlog.OutcomeHTTPError
+		return
+	}
+
+	// 未知模型前置拒绝：客户端点名一个网关根本不提供的模型（ds-flash 实案），
+	// 换任何账号都只会拿到上游 11102「该后端无此模型」——历史行为是把整池逐号打上
+	// model_unavailable 负缓存（每张卡挂一串「预计 N 后重试」的假状态），且每个新号
+	// 都要先被上游拒一次。这里按对外目录（与 /v1/models 同一份）直接 400：
+	// 不打上游、不占选号、不写任何负缓存。
+	if h.rejectUnknownModel(realm, bareModel, realmExplicit) {
+		writeOpenAIErrorHint(w, http.StatusBadRequest, "model_not_found",
+			"model "+bareModel+" is not served by this gateway; see /v1/models for the current list", "")
 		st.status = http.StatusBadRequest
 		st.outcome = reqlog.OutcomeHTTPError
 		return
@@ -1243,6 +1424,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if st.hasCache {
 				cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 			}
+			h.sampleBigPrefixMiss(r, st, rawBody, convID, true)
 			if n := repair.Converted(); n > 0 {
 				// 修复命中：上游本来会把工具调用吐成正文标记，这里已还原成 tool_calls。
 				// 打一行便于运维确认「这次不再空转」以及统计发生率。
@@ -1304,6 +1486,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 		}
+		h.sampleBigPrefixMiss(r, st, rawBody, convID, false)
 		writeJSON(w, http.StatusOK, resp)
 		st.status = http.StatusOK
 		st.outcome = reqlog.OutcomeSuccess

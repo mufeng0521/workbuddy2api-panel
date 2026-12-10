@@ -16,6 +16,14 @@
     "request_archive_max_mb": 100,
     "request_client_info": true
   },
+  "prompt_sample": {
+    "enabled": false,
+    "dir": "",
+    "min_prompt_tokens": 8000,
+    "max_bytes": 32768,
+    "max_per_day": 200,
+    "retention_days": 3
+  },
   "cooldown": {
     "soft_rate": "600s",
     "soft_rate_max": "2h"

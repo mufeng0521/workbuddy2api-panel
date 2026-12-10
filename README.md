@@ -385,6 +385,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | `logging.request_archive_enabled` | `true` | 请求元数据 JSONL 归档开关；不记录提示词、响应正文或 Authorization |
 | `logging.request_retention_days` | `7` | 请求归档保留天数；超期文件在启动和周期清理时删除 |
 | `logging.request_archive_max_mb` | `100` | 请求归档总容量上限（MiB）；超限优先删除最旧文件 |
+| `prompt_sample.enabled` | `false` | **诊断用**大前缀未命中采样：`prompt_tokens ≥ min_prompt_tokens`（缺省 8000）且整段未命中时，把**入站请求体**截断落盘（缺省 32KiB / 每日 200 条 / 保留 3 天，目录缺省 `state_file` 同级的 `prompt-samples/`），用于离线评估「压缩大前缀」的收益（重复字节占比）与「开头动态段」问题。只读快照，不参与转发、**不影响上游前缀缓存**；样本含客户端原文，建议排障时短期开启 |
 | `cooldown.soft_rate` | `600s` | 软限流（429 / 限流文案）冷却基数；同一账号连续触发按 2 倍指数退避 |
 | `cooldown.soft_rate_max` | `2h` | 软冷却指数退避封顶 |
 | `schedule.checkin_hours` | `[9, 21]` | 每日本地时区整点签到 + 余额查询解冻。空数组 / `null` = 未配置回落默认（不是禁用） |

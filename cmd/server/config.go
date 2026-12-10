@@ -48,6 +48,20 @@ type Config struct {
 		RequestClientInfo bool `json:"request_client_info"`
 	} `json:"logging"`
 
+	// PromptSample 大前缀未命中采样（诊断用，默认关闭）。
+	//
+	// 用途：回答「值不值得压缩大前缀」——整段未命中且 prompt ≥ min_prompt_tokens 时，
+	// 把入站请求体截断落盘，离线统计重复字节占比（压缩率上限）与开头动态段（该做
+	// 前缀稳定化而非压缩）。样本含客户端原文，只建议排障时短期开启。
+	PromptSample struct {
+		Enabled         bool   `json:"enabled"`           // 缺省 false
+		Dir             string `json:"dir"`               // 空 = state_file 同目录下的 prompt-samples/
+		MinPromptTokens int    `json:"min_prompt_tokens"` // 缺省 8000
+		MaxBytes        int    `json:"max_bytes"`         // 单条样本保留字节数，缺省 32768
+		MaxPerDay       int    `json:"max_per_day"`       // 每日条数上限，缺省 200
+		RetentionDays   int    `json:"retention_days"`    // 保留天数，缺省 3
+	} `json:"prompt_sample"`
+
 	Server struct {
 		// ReadTimeout 入站请求读取（含 body 上传）总时长上限（issue #100）。
 		// http.Server 的 ReadTimeout 覆盖整个请求读取：大上下文/文件块请求经
@@ -303,6 +317,12 @@ func Default() *Config {
 	// 缺省 true 靠显式赋值实现（同 Schedule 开关）：JSON 里键缺席时字段保留此值，
 	// 只有显式 false 才关闭来源记录。
 	c.Logging.RequestClientInfo = true
+	// 大前缀未命中采样：默认关闭（Enabled 零值 false），只把阈值/上限填成推荐值，
+	// 用户显式打开后即可用；Dir 留空由 main 按 state_file 同目录解析。
+	c.PromptSample.MinPromptTokens = 8000
+	c.PromptSample.MaxBytes = 32768
+	c.PromptSample.MaxPerDay = 200
+	c.PromptSample.RetentionDays = 3
 	c.Schedule.CheckinHours = []int{9, 21}
 	c.Schedule.TravelHours = []int{9, 21}
 	c.Schedule.ActivityHours = []int{10}
@@ -532,6 +552,20 @@ func (c *Config) normalize() error {
 	}
 	if c.Logging.RequestArchiveMaxMB <= 0 {
 		c.Logging.RequestArchiveMaxMB = 100
+	}
+	// 大前缀采样：非正值一律回落推荐值（0 在这里没有合理语义——阈值 0 会采全部请求、
+	// 上限 0 会一条不落，两种都是事故，所以静默归一而不是 fail fast）。
+	if c.PromptSample.MinPromptTokens <= 0 {
+		c.PromptSample.MinPromptTokens = 8000
+	}
+	if c.PromptSample.MaxBytes <= 0 {
+		c.PromptSample.MaxBytes = 32768
+	}
+	if c.PromptSample.MaxPerDay <= 0 {
+		c.PromptSample.MaxPerDay = 200
+	}
+	if c.PromptSample.RetentionDays <= 0 {
+		c.PromptSample.RetentionDays = 3
 	}
 	// 入站读取上限（issue #100）：空值回落默认 300s；"0" 合法（不限制）；
 	// 负值无语义，fail fast（静默钳 0 会把保护悄悄关掉）。

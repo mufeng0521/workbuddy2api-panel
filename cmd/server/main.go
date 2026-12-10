@@ -22,6 +22,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/promptsample"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
@@ -286,6 +287,25 @@ func main() {
 		log.Printf("[reqlog] 请求指标已启用；JSONL 归档已关闭")
 	}
 
+	// 大前缀未命中采样（config.prompt_sample，默认关闭）：为「要不要压缩大前缀」采集
+	// 原始证据。目录缺省与 state 文件同目录，随 state_file 一起搬移。
+	sampleDir := cfg.PromptSample.Dir
+	if sampleDir == "" {
+		sampleDir = stateSibling(cfg.StateFile, "prompt-samples")
+	}
+	promptSampler := promptsample.New(promptsample.Config{
+		Enabled:         cfg.PromptSample.Enabled,
+		Dir:             sampleDir,
+		MinPromptTokens: cfg.PromptSample.MinPromptTokens,
+		MaxBytes:        cfg.PromptSample.MaxBytes,
+		MaxPerDay:       cfg.PromptSample.MaxPerDay,
+		RetentionDays:   cfg.PromptSample.RetentionDays,
+	})
+	defer promptSampler.Close()
+	if promptSampler.Enabled() {
+		log.Printf("[prompt-sample] 大前缀未命中采样已启用：%s", promptSampler.Describe())
+	}
+
 	// 积分历史：把每次真实查到的余额与上一次比对，变动即留痕（新账号首次只建
 	// 基线）。挂载在余额查询路径上（upstream 的余额观察者），签到 / 活跃上报 /
 	// 旅行 / 保活 / 面板手动刷新全覆盖——上游只在少数渠道落金额日志，比对余额
@@ -340,6 +360,7 @@ func main() {
 		Live:         live,
 		Usage:        rec,
 		RequestLog:   requestLog,
+		PromptSample: promptSampler,
 		PromptMode:   cfg.Prompt.Mode,
 		PromptText:   cfg.PromptText,
 		// 来源记录开关经 livecfg 热生效；此处同时填静态字段，供 Live 为 nil 的
@@ -369,6 +390,10 @@ func main() {
 	// 模型归零；倍率表当时尚未建立）。
 	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
 	go warmModelRates(ctx, up, p)
+	// 未知模型判据的目录快照（「不在网关目录里就直接 400、不打上游」）：启动即预热。
+	p.SetModelKnownOf(h.ModelKnown) // 模型锁池区分「真限流」与「网关不提供的模型名」
+	server.ModelCatalogWarmup = true
+	h.WarmModels()
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
