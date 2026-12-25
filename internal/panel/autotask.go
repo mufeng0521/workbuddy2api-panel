@@ -624,6 +624,12 @@ func runMiniExpert(p *Panel, a *auth.Auth) (string, error) {
 	return fmt.Sprintf("任务点亮并领取奖励（+%dc +%de）", credit, energy), nil
 }
 
+// strictEnterpriseSessionGate 读取当前严格会话门控开关（与 scheduler 侧同源；
+// Scheduler 为 nil 时默认 false = 放开 enterprise_switch 个人号）。
+func (p *Panel) strictEnterpriseSessionGate() bool {
+	return p.cfg.Scheduler != nil && p.cfg.Scheduler.StrictEnterpriseSessionGateEnabled()
+}
+
 // accountTaskAuto 一键完成单个任务：执行对应动作 → 回读进度 → 汇报结果。
 func (p *Panel) accountTaskAuto(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
@@ -631,13 +637,17 @@ func (p *Panel) accountTaskAuto(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
-	// 企业上下文门控（企业版 / 企业切换会话）：行为事件会被上游静默丢弃或
-	// 直接 403，执行任何成长任务都是零收益白跑（含真实对话配额）——直接拒绝
-	// 并给出修复路径，不再让用户对着「已上报但进度 0/x」猜原因
-	// （见 auth.IsEnterpriseSession）。
-	if a.IsEnterpriseSession() {
+	// 企业门控：真企业号（enterpriseId 非空）无个人成长体系直接拒绝；enterpriseId
+	// 为空的个人号默认放开（即便带 token_source=enterprise_switch，2026-12-25 线上实测个人任务
+	// 与连登礼包正常），仅在严格会话门控开关开启时按旧口径拒绝切换会话。
+	if a.IsEnterprise() {
 		writeErr(w, http.StatusUnprocessableEntity,
-			"该账号为企业版/企业切换会话（token_source=enterprise_switch），无个人成长体系，成长任务行为事件会被上游忽略；请移除账号后以个人身份重新登录")
+			"企业版账号无个人成长体系，不支持成长任务行为上报")
+		return
+	}
+	if p.strictEnterpriseSessionGate() && a.IsEnterpriseSession() {
+		writeErr(w, http.StatusUnprocessableEntity,
+			"已开启严格会话门控（features.strict_enterprise_session_gate），跳过 token_source=enterprise_switch 会话的成长任务")
 		return
 	}
 	var body struct {
@@ -1274,12 +1284,16 @@ func (p *Panel) accountTaskAutoAll(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
-	// 企业上下文门控：与 accountTaskAuto 同口径（企业版 / 企业切换会话下成长任务
-	// 行为事件被上游静默丢弃，跑全量只会白耗真实对话配额）。「一键完成全部」与
-	// 单任务入口共用同一套动作，必须一并挡上（下游 fork 吸收本 PR 时发现的缺口）。
-	if a.IsEnterpriseSession() {
+	// 企业门控与 accountTaskAuto 同口径：真企业号始终拒绝；enterprise_switch 个人号
+	// 默认放开，仅严格会话门控开启时拒绝。「一键完成全部」与单任务入口必须一致。
+	if a.IsEnterprise() {
 		writeErr(w, http.StatusUnprocessableEntity,
-			"该账号为企业版/企业切换会话（token_source=enterprise_switch），无个人成长体系，成长任务行为事件会被上游忽略；请移除账号后以个人身份重新登录")
+			"企业版账号无个人成长体系，不支持成长任务行为上报")
+		return
+	}
+	if p.strictEnterpriseSessionGate() && a.IsEnterpriseSession() {
+		writeErr(w, http.StatusUnprocessableEntity,
+			"已开启严格会话门控（features.strict_enterprise_session_gate），跳过 token_source=enterprise_switch 会话的成长任务")
 		return
 	}
 	// per-account 互斥（与单任务动作共用一把锁）：重复点击 409。

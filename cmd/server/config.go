@@ -14,6 +14,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
 // Config 顶层配置。
@@ -69,6 +70,10 @@ type Config struct {
 		// 400 "read body: ... i/o timeout"。缺省 "300s"；"0" = 不限制
 		//（慢速 body 可无限占用连接，自担风险）；改动需重启进程。
 		ReadTimeout string `json:"read_timeout"` // "300s"；"0" = 不限制
+		// MaxBodyMB 入站请求体大小上限（MiB），<=0（默认 0）= 不设网关侧上限，
+		// 保持上游裁定（多图 base64 会话不撞网关默认 413）；>0 时超过上限返回
+		// 413 request_too_large。改动需重启进程；可用 WB2A_MAX_BODY_MB 覆盖。
+		MaxBodyMB int `json:"max_body_mb"`
 	} `json:"server"`
 
 	Cooldown struct {
@@ -197,6 +202,16 @@ type Config struct {
 	Features struct {
 		// SanitizeBlacklistFingerprints 出站请求体黑名单指纹脱敏（默认 true；false 完全还原）。
 		SanitizeBlacklistFingerprints bool `json:"sanitize_blacklist_fingerprints"`
+		// SanitizeExtraFeatures 追加的预检触发子串（可选，大小写敏感字面量；空串忽略）。
+		SanitizeExtraFeatures []string `json:"sanitize_extra_features"`
+		// SanitizeExtraRewrites 追加的正则替换规则（先洗内置规则，再按顺序跑这些正则；
+		// Replace 支持 $1 捕获组与空串删除。保存前校验正则合法性，坏正则拒绝保存且
+		// 不影响线上旧规则；热生效）。仅 config.json 配置，不走环境变量。
+		SanitizeExtraRewrites []upstream.SanitizeRewriteRule `json:"sanitize_extra_rewrites"`
+		// StrictEnterpriseSessionGate 严格企业切换会话门控（默认 false = 允许
+		// enterpriseId 为空的个人号即便 JWT 带 token_source=enterprise_switch 也做成长任务；
+		// true 恢复按 token_source 跳过切换会话的旧行为；真企业号始终跳过）。
+		StrictEnterpriseSessionGate bool `json:"strict_enterprise_session_gate"`
 	} `json:"features"`
 
 	Models struct {
@@ -271,6 +286,10 @@ type Config struct {
 		// 另一域再选一次；显式 cn:/global: 前缀不受影响，行为与引入前完全一致。
 		// 语义取舍：跨域会消耗另一个域的额度，属策略选择，故默认关闭、显式开启。
 		CrossDomainFallback bool `json:"cross_domain_fallback"`
+		// LatencyAwareEnabled 延迟感知选号：按候选 TTFB EWMA 相对中位数调整权重；
+		// 开启后慢号降权、快过期积分号豁免；无样本新号不受影响。默认 false（关闭）；
+		// 面板保存热生效。
+		LatencyAwareEnabled bool `json:"latency_aware_enabled"`
 	} `json:"pool"`
 
 	SessionSticky struct {
@@ -534,8 +553,24 @@ func applyEnv(c *Config) {
 			c.Pool.PreferExpiring = b
 		}
 	}
+	if v := os.Getenv("WB2A_LATENCY_AWARE"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Pool.LatencyAwareEnabled = b
+		}
+	}
+	if v := os.Getenv("WB2A_STRICT_ENTERPRISE_SESSION_GATE"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Features.StrictEnterpriseSessionGate = b
+		}
+	}
 	if v := os.Getenv("WB2A_DNS"); v != "" {
 		c.DNSServers = splitCSV(v)
+	}
+	if v := os.Getenv("WB2A_MAX_BODY_MB"); v != "" {
+		// 非整数忽略（保持原值）；允许 0 或负数 = 关闭网关侧上限。
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Server.MaxBodyMB = n
+		}
 	}
 }
 

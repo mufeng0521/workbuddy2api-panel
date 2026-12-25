@@ -33,7 +33,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.13.0-panel"
+const appVersion = "1.13.3-panel"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -107,6 +107,7 @@ func main() {
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
 	p.SetCrossDomainFallback(cfg.Pool.CrossDomainFallback) // 裸名跨域回退（issue #135，默认关闭）
+	p.SetLatencyAware(cfg.Pool.LatencyAwareEnabled)        // 延迟感知选号（默认关闭）
 	_ = p.SetScheduling(cfg.Pool.Strategy, cfg.Pool.AccountOrder)
 
 	// 会话粘性路由（可配关闭）。
@@ -154,6 +155,11 @@ func main() {
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
+	// 额外净化规则（正则替换 + 预检词）：手写配置有坏正则时显眼告警并忽略整批，
+	// 保持内置净化照常工作、不中断启动。
+	if err := upstream.SetSanitizeExtra(cfg.Features.SanitizeExtraFeatures, cfg.Features.SanitizeExtraRewrites); err != nil {
+		log.Printf("ERR: invalid sanitize_extra_rewrites in config ignored: %v", err)
+	}
 	// 出站 UA 与归属头（issue #42 + 上游同步）：
 	// UserAgent 非空则完全覆盖；ClientVersion/CliVersion 缺省对齐官方形态；
 	// ClientName 非空时 chat 路径注入 X-IDE-* 四头（用量归因对齐官方桌面端）。
@@ -207,6 +213,8 @@ func main() {
 		GrowthDisabled:     !cfg.Schedule.GrowthEnabled,
 		// 保号类四任务是否覆盖禁用账号（缺省 false = 禁用即跳过，保持既有行为）。
 		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
+		// 严格企业切换会话门控（缺省 false = 个人号即便带 enterprise_switch 也照常做成长任务）。
+		StrictEnterpriseSessionGate: cfg.Features.StrictEnterpriseSessionGate,
 	})
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
@@ -363,6 +371,9 @@ func main() {
 		PromptSample: promptSampler,
 		PromptMode:   cfg.Prompt.Mode,
 		PromptText:   cfg.PromptText,
+		// 入站请求体上限：server.max_body_mb <= 0（默认 0）传 0 = 网关不设上限
+		//（handler 侧 <=0 语义为不限制）；>0 时换算为字节数启用 413 护栏。
+		MaxPayloadBytes: int64(cfg.Server.MaxBodyMB) << 20,
 		// 来源记录开关经 livecfg 热生效；此处同时填静态字段，供 Live 为 nil 的
 		// 裸用/测试路径拿到同一缺省值。
 		RecordClientInfo: cfg.Logging.RequestClientInfo,
@@ -400,8 +411,8 @@ func main() {
 		Handler:           h,
 		ReadHeaderTimeout: 30 * time.Second,
 		// ReadTimeout 覆盖整个请求读取（含 body 上传）：防慢速 body 拖死连接。
-		// 请求体已无网关侧上限（max_body_mb 移除）。缺省 300s（issue #100：旧固定
-		// 60s 会掐掉大上下文/文件块经反代链的慢速上传，客户端收到
+		// 请求体默认无网关侧上限（server.max_body_mb > 0 时启用 413 护栏）。缺省 300s
+		//（issue #100：旧固定 60s 会掐掉大上下文/文件块经反代链的慢速上传，客户端收到
 		// 400 "read body: ... i/o timeout"）；server.read_timeout="0" 显式关闭。
 		// 改动需重启进程。
 		ReadTimeout: cfg.ServerReadTimeoutDur,
@@ -480,7 +491,8 @@ func panelListenPath(listen string) string {
 //
 // 热生效范围（设计取舍）：
 //   - api_key / cooldown.soft_rate / features.sanitize_blacklist_fingerprints → livecfg 快照
-//   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetCreditFloor
+//   - features.sanitize_extra_features / features.sanitize_extra_rewrites → upstream.SetSanitizeExtra（原子快照）
+//   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetCreditFloor/SetLatencyAware
 //   - schedule.* → scheduler.Reconfigure/SetBalanceInterval/SetExpiringSoonWindow
 //
 // 需重启（涉及监听地址、HTTP client 超时、auth_dir 等装配期依赖）：
@@ -508,6 +520,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	newCfg, err := ParseConfig(mergedJSON(merged))
 	if err != nil {
 		return nil, err
+	}
+	// 2.5) 额外净化规则预校验：坏正则 / 空 pattern 拒绝保存，不落盘也不影响
+	// 线上正在生效的旧规则（原子切换只在全部合法时发生）。
+	if err := upstream.ValidateSanitizeExtra(newCfg.Features.SanitizeExtraFeatures, newCfg.Features.SanitizeExtraRewrites); err != nil {
+		return nil, fmt.Errorf("invalid sanitize_extra_rewrites: %w", err)
 	}
 
 	// 3) 落盘（原子替换）。
@@ -557,6 +574,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		HiddenModels:         livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
 	})
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
+	if err := upstream.SetSanitizeExtra(newCfg.Features.SanitizeExtraFeatures, newCfg.Features.SanitizeExtraRewrites); err != nil {
+		// 写盘前已 ValidateSanitizeExtra 过，这里仅防御性兜底：保留旧规则并显眼告警。
+		log.Printf("ERR: apply sanitize extra: %v", err)
+	}
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
@@ -568,6 +589,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
 	p.SetCrossDomainFallback(newCfg.Pool.CrossDomainFallback) // 裸名跨域回退热生效（issue #135）
+	p.SetLatencyAware(newCfg.Pool.LatencyAwareEnabled)        // 延迟感知选号热生效
 	_ = p.SetScheduling(newCfg.Pool.Strategy, newCfg.Pool.AccountOrder)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
 	sch.Reconfigure(
@@ -580,6 +602,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	sch.SetBalanceInterval(newCfg.BalanceRefreshInterval)
 	sch.SetTaskSweepInterval(newCfg.TaskSweepInterval)
 	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
+	sch.SetStrictEnterpriseSessionGate(newCfg.Features.StrictEnterpriseSessionGate)
 
 	return restartRequiredFields(newCfg), nil
 }
@@ -619,7 +642,10 @@ func restartRequiredFields(c *Config) []string {
 	}
 	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval")
 	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb")
-	out = append(out, "server.read_timeout")
+	out = append(out, "server.read_timeout", "server.max_body_mb")
+	// prompt.mode 与 prompt.file 装配期注入 handler（normalizePrompt 读取 prompt.file，
+	// PromptMode/PromptText 仅启动时写入），热应用不更新，改动需重启进程生效。
+	out = append(out, "prompt.mode", "prompt.file")
 	// realm_fallback 在装配期注入 handler（跨域回退开关是 handler 静态字段），
 	// 改动需重启进程——不列会显示"已保存"却仍按旧开关路由。
 	out = append(out, "realm_fallback")

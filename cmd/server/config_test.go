@@ -4,9 +4,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
 func TestDefault(t *testing.T) {
@@ -764,6 +770,18 @@ func TestPromptLegacyConfigNoImpact(t *testing.T) {
 	}
 }
 
+// TestPromptFieldsRequireRestart prompt.mode / prompt.file 只在启动装配期注入
+// handler（PromptMode / PromptText），热应用不更新：必须列在 restartRequiredFields
+// 里提示重启，否则面板改完会误报"已立即生效"。
+func TestPromptFieldsRequireRestart(t *testing.T) {
+	fields := restartRequiredFields(Default())
+	for _, want := range []string{"prompt.mode", "prompt.file"} {
+		if !slices.Contains(fields, want) {
+			t.Errorf("restartRequiredFields 应包含 %s，实际=%v", want, fields)
+		}
+	}
+}
+
 // TestUpstreamUserAgentConfig 配置 upstream.user_agent 与 env WB2A_USER_AGENT 均生效，
 // 缺省空串保持现状（headers 层回落到 clientUA）。
 func TestUpstreamUserAgentConfig(t *testing.T) {
@@ -954,5 +972,225 @@ func TestFallbackProbeWindowNormalize(t *testing.T) {
 	c.Pool.FallbackProbeWindow = "abc"
 	if err := c.normalize(); err == nil {
 		t.Error("unparsable fallback_probe_window should fail fast")
+	}
+}
+
+// TestServerMaxBodyMB 入站请求体上限：默认 0（不设网关侧上限），
+// JSON 与 env WB2A_MAX_BODY_MB 可覆盖；非法非整数忽略，负值按关闭语义保留；
+// 该字段装配期读取，restartRequiredFields 须包含 server.max_body_mb。
+func TestServerMaxBodyMB(t *testing.T) {
+	c := Default()
+	if c.Server.MaxBodyMB != 0 {
+		t.Fatalf("default MaxBodyMB=%d want 0（默认不设网关侧上限）", c.Server.MaxBodyMB)
+	}
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.Server.MaxBodyMB != 0 {
+		t.Fatalf("normalize 后 MaxBodyMB=%d want 0", c.Server.MaxBodyMB)
+	}
+	if !slices.Contains(restartRequiredFields(c), "server.max_body_mb") {
+		t.Error("restartRequiredFields 应包含 server.max_body_mb")
+	}
+
+	// JSON 配置覆盖。
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(fp, []byte(`{"server":{"max_body_mb":64}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cj, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cj.Server.MaxBodyMB != 64 {
+		t.Errorf("json MaxBodyMB=%d want 64", cj.Server.MaxBodyMB)
+	}
+
+	// env 覆盖。
+	t.Setenv("WB2A_MAX_BODY_MB", "32")
+	ce, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ce.Server.MaxBodyMB != 32 {
+		t.Errorf("env MaxBodyMB=%d want 32", ce.Server.MaxBodyMB)
+	}
+
+	// 非整数忽略（保持默认 0）；负数表示关闭。
+	t.Setenv("WB2A_MAX_BODY_MB", "bogus")
+	cb, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cb.Server.MaxBodyMB != 0 {
+		t.Errorf("bogus env MaxBodyMB=%d want 0", cb.Server.MaxBodyMB)
+	}
+	t.Setenv("WB2A_MAX_BODY_MB", "-1")
+	cn, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cn.Server.MaxBodyMB != -1 {
+		t.Errorf("negative env MaxBodyMB=%d want -1（关闭语义）", cn.Server.MaxBodyMB)
+	}
+}
+
+// TestLatencyAwareConfig 延迟感知选号开关：默认 false、JSON 显式 true、env
+// WB2A_LATENCY_AWARE=true 可覆盖，且热生效不进 restartRequiredFields。
+func TestLatencyAwareConfig(t *testing.T) {
+	c := Default()
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Pool.LatencyAwareEnabled {
+		t.Fatal("latency_aware_enabled default should be false")
+	}
+	cj, err := ParseConfig([]byte(`{"pool":{"latency_aware_enabled":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cj.Pool.LatencyAwareEnabled {
+		t.Fatal("json latency_aware_enabled=true not parsed")
+	}
+	t.Setenv("WB2A_LATENCY_AWARE", "true")
+	ce, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ce.Pool.LatencyAwareEnabled {
+		t.Fatal("env WB2A_LATENCY_AWARE=true not applied")
+	}
+	if slices.Contains(restartRequiredFields(ce), "pool.latency_aware_enabled") {
+		t.Error("latency_aware_enabled should hot-apply without restart")
+	}
+}
+
+// TestFeaturesSanitizeExtraConfig features.sanitize_extra_features /
+// sanitize_extra_rewrites 的 JSON 反序列化。
+func TestFeaturesSanitizeExtraConfig(t *testing.T) {
+	raw := `{"features":{"sanitize_extra_features":["FOO","  "],"sanitize_extra_rewrites":[{"pattern":"(?i)foo","replace":"bar"}]}}`
+	c, err := ParseConfig([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Features.SanitizeExtraFeatures) != 2 || c.Features.SanitizeExtraFeatures[0] != "FOO" {
+		t.Fatalf("sanitize_extra_features=%v", c.Features.SanitizeExtraFeatures)
+	}
+	if len(c.Features.SanitizeExtraRewrites) != 1 ||
+		c.Features.SanitizeExtraRewrites[0].Pattern != `(?i)foo` ||
+		c.Features.SanitizeExtraRewrites[0].Replace != "bar" {
+		t.Fatalf("sanitize_extra_rewrites=%+v", c.Features.SanitizeExtraRewrites)
+	}
+}
+
+// sanitizeProbe 用出站 PrepareBodyOpt 观察净化后的 user content（仅测试用）。
+func sanitizeProbe(t *testing.T, text string) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
+		"model":    "glm-5.2",
+		"messages": []any{map[string]any{"role": "user", "content": text}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := upstream.PrepareBodyOpt(body, true)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := obj["messages"].([]any)
+	if len(msgs) == 0 {
+		t.Fatalf("sanitizeProbe: no messages in %s", out)
+	}
+	got, _ := msgs[0].(map[string]any)["content"].(string)
+	return got
+}
+
+// TestSaveConfigSanitizeExtraValidateBeforeWrite saveConfig 写盘前预校验：
+// 非法正则拒绝保存（返回 error、目标 config.json 字节不变、线上旧规则不变）；
+// 合法规则落盘并热生效（出站请求即可见替换结果）。
+func TestSaveConfigSanitizeExtraValidateBeforeWrite(t *testing.T) {
+	t.Cleanup(func() { _ = upstream.SetSanitizeExtra(nil, nil) })
+	fp := filepath.Join(t.TempDir(), "config.json")
+	original := []byte(`{"features":{"sanitize_blacklist_fingerprints":true},"custom":"keep"}`)
+	if err := os.WriteFile(fp, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := pool.New("")
+	live := livecfg.New(livecfg.Snapshot{})
+	up := upstream.New()
+	sch := scheduler.New(scheduler.Config{})
+	if err := upstream.SetSanitizeExtra(nil, []upstream.SanitizeRewriteRule{{Pattern: `OLD-RULE`, Replace: "NEW-RULE"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := saveConfig([]byte(`{"features":{"sanitize_extra_rewrites":[{"pattern":"("}]}}`), fp, live, p, up, sch)
+	if err == nil || !strings.Contains(err.Error(), "sanitize_extra_rewrites") {
+		t.Fatalf("invalid rewrite err=%v want sanitize_extra_rewrites error", err)
+	}
+	after, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(original) {
+		t.Fatal("invalid save changed config file")
+	}
+	if got := sanitizeProbe(t, "OLD-RULE"); got != "NEW-RULE" {
+		t.Fatalf("old rules lost after rejected save: %q", got)
+	}
+
+	raw := []byte(`{"features":{"sanitize_extra_features":["EXTRA-RULE-X"],"sanitize_extra_rewrites":[{"pattern":"EXTRA-RULE-X","replace":"CLEAN-X"}]}}`)
+	if _, err := saveConfig(raw, fp, live, p, up, sch); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(saved), "EXTRA-RULE-X") || !strings.Contains(string(saved), "keep") {
+		t.Fatalf("saved config missing content: %s", saved)
+	}
+	if got := sanitizeProbe(t, "EXTRA-RULE-X"); got != "CLEAN-X" {
+		t.Fatalf("hot apply failed: %q", got)
+	}
+}
+
+// TestStrictEnterpriseSessionGateConfig 严格企业会话门控配置：默认 false（放开个人号）、
+// JSON 开启、env 覆盖，以及经 saveConfig 热应用到运行中的 scheduler。
+func TestStrictEnterpriseSessionGateConfig(t *testing.T) {
+	c := Default()
+	if c.Features.StrictEnterpriseSessionGate {
+		t.Fatal("StrictEnterpriseSessionGate 默认应为 false（放开个人号成长任务）")
+	}
+	parsed, err := ParseConfig([]byte(`{"features":{"strict_enterprise_session_gate":true}}`))
+	if err != nil || !parsed.Features.StrictEnterpriseSessionGate {
+		t.Fatalf("JSON strict_enterprise_session_gate=true 未生效: %v", err)
+	}
+	t.Setenv("WB2A_STRICT_ENTERPRISE_SESSION_GATE", "true")
+	c2 := Default()
+	applyEnv(c2)
+	if !c2.Features.StrictEnterpriseSessionGate {
+		t.Fatal("WB2A_STRICT_ENTERPRISE_SESSION_GATE=true 未生效")
+	}
+
+	// saveConfig 热应用验证
+	p := pool.New("")
+	up := &upstream.Client{}
+	sch := scheduler.New(scheduler.Config{Pool: p, Upstream: up})
+	if sch.StrictEnterpriseSessionGateEnabled() {
+		t.Fatal("新 Scheduler 默认 StrictEnterpriseSessionGate 应为 false")
+	}
+	live := livecfg.New(livecfg.Snapshot{APIKey: "k"})
+	fp := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(fp, []byte(`{"api_key":"k"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"features":{"strict_enterprise_session_gate":true}}`)
+	if _, err := saveConfig(raw, fp, live, p, up, sch); err != nil {
+		t.Fatalf("saveConfig: %v", err)
+	}
+	if !sch.StrictEnterpriseSessionGateEnabled() {
+		t.Fatal("saveConfig 后 scheduler.StrictEnterpriseSessionGate 应热更新为 true")
 	}
 }

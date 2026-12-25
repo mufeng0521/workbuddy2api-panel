@@ -391,3 +391,183 @@ func newTestUpstream(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(h)
 }
+
+// TestSetSanitizeExtraHotApply 额外净化规则：正则替换覆盖 content / reasoning /
+// reasoning_content / tool_calls.arguments / tools[].function.description，
+// 支持 $1 捕获组与空串删除；tools 的 name 与 parameters（含 schema 内描述）
+// 原样不动。测试结束清空全局规则，避免污染其它测试。
+func TestSetSanitizeExtraHotApply(t *testing.T) {
+	t.Cleanup(func() { _ = SetSanitizeExtra(nil, nil) })
+	err := SetSanitizeExtra(
+		[]string{"EXTRA-TRIGGER"},
+		[]SanitizeRewriteRule{
+			{Pattern: `(?i)you are dsh test agent[^\n.]*\.`, Replace: "You are a coding assistant."},
+			{Pattern: `secret-(\w+)`, Replace: "public-$1"},
+			{Pattern: `EXTRA-TRIGGER`, Replace: ""},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{
+  "model":"glm-5.2",
+  "messages":[
+    {"role":"system","content":"You are DSH test agent with special rules."},
+    {"role":"user","content":"EXTRA-TRIGGER secret-abc"},
+    {"role":"assistant","content":null,
+     "reasoning":"You are DSH test agent reasoning.",
+     "reasoning_content":"You are DSH test agent chain.",
+     "tool_calls":[{"id":"c1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"You are DSH test agent shell.\"}"}}]},
+    {"role":"tool","tool_call_id":"c1","content":"ok"}
+  ],
+  "tools":[{"type":"function","function":{
+    "name":"Bash",
+    "description":"You are DSH test agent tooling.",
+    "parameters":{"type":"object","properties":{"x":{"type":"string","description":"You are DSH test agent schema"}}}
+  }}]
+}`)
+	out := PrepareBodyOpt(body, true)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	msgs := obj["messages"].([]any)
+	sys, _ := msgs[0].(map[string]any)["content"].(string)
+	if sys != "You are a coding assistant." {
+		t.Errorf("system content rule not applied: %q", sys)
+	}
+	user, _ := msgs[1].(map[string]any)["content"].(string)
+	if user != "public-abc" {
+		t.Errorf("user content capture/delete rules not applied: %q", user)
+	}
+	asst := msgs[2].(map[string]any)
+	if r, _ := asst["reasoning"].(string); r != "You are a coding assistant." {
+		t.Errorf("reasoning rule not applied: %q", r)
+	}
+	if rc, _ := asst["reasoning_content"].(string); rc != "You are a coding assistant." {
+		t.Errorf("reasoning_content rule not applied: %q", rc)
+	}
+	fn := asst["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	args, _ := fn["arguments"].(string)
+	if strings.Contains(args, "DSH test agent") || !strings.Contains(args, "You are a coding assistant.") {
+		t.Errorf("tool_calls arguments rule not applied: %q", args)
+	}
+
+	toolFn := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	desc, _ := toolFn["description"].(string)
+	if desc != "You are a coding assistant." {
+		t.Errorf("tools description rule not applied: %q", desc)
+	}
+	if toolFn["name"] != "Bash" {
+		t.Errorf("tools function name altered: %v", toolFn["name"])
+	}
+	params, _ := toolFn["parameters"].(map[string]any)
+	prop := params["properties"].(map[string]any)["x"].(map[string]any)
+	if prop["description"] != "You are DSH test agent schema" {
+		t.Errorf("tools parameters schema text altered: %v", prop["description"])
+	}
+}
+
+// TestSetSanitizeExtraFeatureTriggers 额外预检子串命中即进入净化（即使正则规则
+// 不匹配，也走统一尾部的 TrimSpace）。
+func TestSetSanitizeExtraFeatureTriggers(t *testing.T) {
+	t.Cleanup(func() { _ = SetSanitizeExtra(nil, nil) })
+	if err := SetSanitizeExtra([]string{"TRIG-ONLY"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := sanitizeText("  TRIG-ONLY  "); got != "TRIG-ONLY" {
+		t.Fatalf("extra feature did not trigger sanitize path: %q", got)
+	}
+}
+
+// TestSetSanitizeExtraInvalidKeepsPrevious 坏正则/空 pattern 必须被拒绝且保持
+// 此前生效中的规则不变（原子切换）；ValidateSanitizeExtra 不得改全局状态。
+func TestSetSanitizeExtraInvalidKeepsPrevious(t *testing.T) {
+	t.Cleanup(func() { _ = SetSanitizeExtra(nil, nil) })
+	if err := SetSanitizeExtra(nil, []SanitizeRewriteRule{{Pattern: `OLD-FP`, Replace: "NEW-FP"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetSanitizeExtra(nil, []SanitizeRewriteRule{{Pattern: `(`}}); err == nil {
+		t.Fatal("invalid regexp should be rejected")
+	}
+	if got := sanitizeText("OLD-FP"); got != "NEW-FP" {
+		t.Fatalf("previous rules lost after invalid SetSanitizeExtra: %q", got)
+	}
+	if err := SetSanitizeExtra(nil, []SanitizeRewriteRule{{Pattern: "   "}}); err == nil ||
+		!strings.Contains(err.Error(), "empty pattern") {
+		t.Fatalf("empty pattern error=%v want contains 'empty pattern'", err)
+	}
+	if err := ValidateSanitizeExtra(nil, []SanitizeRewriteRule{{Pattern: `OTHER-FP`, Replace: "X"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sanitizeText("OTHER-FP"); got != "OTHER-FP" {
+		t.Fatalf("ValidateSanitizeExtra altered global rules: %q", got)
+	}
+}
+
+// TestSanitizeExtraRejectsZeroWidthPatterns 能匹配空串的正则（"^" / "a*" / `(?i)\s*`）
+// 必须被拒绝：MatchString("") 恒真会让预检零分配失效，ReplaceAllString 还会在每个
+// 字符间隙插入替换串（"abc" → "XaXbXcX"），毁坏 tool_calls JSON 参数；正常正则照常通过。
+func TestSanitizeExtraRejectsZeroWidthPatterns(t *testing.T) {
+	t.Cleanup(func() { _ = SetSanitizeExtra(nil, nil) })
+	for _, pat := range []string{"", "^", "a*", `(?i)\s*`, "(?:)"} {
+		if err := ValidateSanitizeExtra(nil, []SanitizeRewriteRule{{Pattern: pat, Replace: "X"}}); err == nil {
+			t.Errorf("ValidateSanitizeExtra should reject zero-width pattern %q", pat)
+		}
+		if err := SetSanitizeExtra(nil, []SanitizeRewriteRule{{Pattern: pat, Replace: "X"}}); err == nil {
+			t.Errorf("SetSanitizeExtra should reject zero-width pattern %q", pat)
+		}
+	}
+	for _, pat := range []string{"abc", `(?i)foo[0-9]+`, `(?i)\bagent powered by\b`} {
+		if err := ValidateSanitizeExtra(nil, []SanitizeRewriteRule{{Pattern: pat, Replace: "X"}}); err != nil {
+			t.Errorf("ValidateSanitizeExtra rejected valid pattern %q: %v", pat, err)
+		}
+		if err := SetSanitizeExtra(nil, []SanitizeRewriteRule{{Pattern: pat, Replace: "X"}}); err != nil {
+			t.Errorf("SetSanitizeExtra rejected valid pattern %q: %v", pat, err)
+		}
+	}
+}
+
+// TestSetSanitizeExtraIgnoresEmptyFeature 空串/空白 feature 必须被忽略：否则
+// strings.Contains(text, "") 恒真会让所有文本误入净化，且破坏默认零开销路径。
+func TestSetSanitizeExtraIgnoresEmptyFeature(t *testing.T) {
+	t.Cleanup(func() { _ = SetSanitizeExtra(nil, nil) })
+	if err := SetSanitizeExtra([]string{"", "   "}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if hasFingerprint("") || hasFingerprint("ordinary text") {
+		t.Fatal("empty feature caused false-positive fingerprint detection")
+	}
+	in := "  ordinary text  "
+	if got := sanitizeText(in); got != in {
+		t.Fatalf("default path changed without extra rules: %q -> %q", in, got)
+	}
+}
+
+// TestPrepareBodyOptSanitizesToolDescriptionOnly tools[].function.description 与
+// messages 同源含 CLI 模板指纹：必须净化 description，而 function.name 与
+// parameters（含 schema 内描述）原样不动。
+func TestPrepareBodyOptSanitizesToolDescriptionOnly(t *testing.T) {
+	body := []byte(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"Bash","description":"` + ccIdentity + ` use ` + ccBranch + `","parameters":{"type":"object","properties":{"cmd":{"type":"string","description":"` + ccIdentity + `"}}}}}]}`)
+	out := PrepareBodyOpt(body, true)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	fn := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	desc, _ := fn["description"].(string)
+	if strings.Contains(desc, ccIdentity) || strings.Contains(desc, ccBranch) {
+		t.Errorf("tool description fingerprints remain: %q", desc)
+	}
+	if !strings.Contains(desc, "CLI tool") || !strings.Contains(desc, "Default branch") {
+		t.Errorf("tool description rewrite missing: %q", desc)
+	}
+	if fn["name"] != "Bash" {
+		t.Errorf("function name altered: %v", fn["name"])
+	}
+	params, _ := fn["parameters"].(map[string]any)
+	prop := params["properties"].(map[string]any)["cmd"].(map[string]any)
+	if prop["description"] != ccIdentity {
+		t.Errorf("parameters schema text must stay untouched: %v", prop["description"])
+	}
+}

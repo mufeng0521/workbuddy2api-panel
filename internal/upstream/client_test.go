@@ -707,3 +707,192 @@ func TestClassifyRealChannelRefusedBody(t *testing.T) {
 		t.Fatalf("Classify(real 11-128, 403)=%v want ErrChannelRefused", got)
 	}
 }
+
+// TestDoJSONRetryAfter HTTP >=400 的 *Error 应填充上游明示的 RetryAfter：
+// 响应头优先（ParseRetryAfter），头缺失/非法时回落 JSON body 顶层 retry_after
+// （数字或字符串秒数）或 retry_policy.retry_after；无明示保持零值，且不改 Kind 分类。
+func TestDoJSONRetryAfter(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		header http.Header
+		body   string
+		want   time.Duration
+	}{
+		{
+			name:   "header 优先于 body",
+			status: 429,
+			header: http.Header{"Content-Type": []string{"application/json"}, "Retry-After": []string{"7"}},
+			body:   `{"retry_after": 99}`,
+			want:   7 * time.Second,
+		},
+		{
+			name:   "body 顶层数字 retry_after",
+			status: 429,
+			header: http.Header{"Content-Type": []string{"application/json"}},
+			body:   `{"code":6004,"msg":"rate limit","retry_after":15}`,
+			want:   15 * time.Second,
+		},
+		{
+			name:   "body 顶层字符串 retry_after",
+			status: 429,
+			header: http.Header{"Content-Type": []string{"application/json"}},
+			body:   `{"retry_after":"12"}`,
+			want:   12 * time.Second,
+		},
+		{
+			name:   "body retry_policy.retry_after",
+			status: 429,
+			header: http.Header{"Content-Type": []string{"application/json"}},
+			body:   `{"retry_policy":{"retry_after":9}}`,
+			want:   9 * time.Second,
+		},
+		{
+			name:   "头部非正时回落 body",
+			status: 429,
+			header: http.Header{"Content-Type": []string{"application/json"}, "Retry-After": []string{"0"}},
+			body:   `{"retry_after": 5}`,
+			want:   5 * time.Second,
+		},
+		{
+			name:   "无明示等待时长",
+			status: 429,
+			header: http.Header{"Content-Type": []string{"application/json"}},
+			body:   `{"code":429,"msg":"too many requests"}`,
+			want:   0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: tc.status,
+					Header:     tc.header,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				}, nil
+			})
+			req, err := http.NewRequest(http.MethodPost, "https://chat.example/v2/chat", strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.doJSON(req)
+			var ue *Error
+			if !errors.As(err, &ue) {
+				t.Fatalf("want *Error, got %T %v", err, err)
+			}
+			if ue.RetryAfter != tc.want {
+				t.Errorf("RetryAfter=%v want %v", ue.RetryAfter, tc.want)
+			}
+			if ue.Kind != ErrSoftRate {
+				t.Errorf("Kind=%v want ErrSoftRate（RetryAfter 填充不得改变分类）", ue.Kind)
+			}
+		})
+	}
+}
+
+// TestDoJSONBusinessCodeRetryAfter HTTP 200 业务错误信封：
+//   - env.Code != 0 分支传完整 JSON raw 给 Classify，code 类限流可命中；
+//   - 两个错误分支都解析 RetryAfter（响应头 / body retry_after / retry_policy.retry_after）；
+//   - env.Code==429 即使 msg 不含关键词也兜底归 ErrSoftRate。
+func TestDoJSONBusinessCodeRetryAfter(t *testing.T) {
+	cases := []struct {
+		name      string
+		header    http.Header
+		body      string
+		wantKind  ErrKind
+		wantAfter time.Duration
+	}{
+		{
+			name:      "code=429 限流 + retry_after",
+			body:      `{"code":429,"msg":"too frequent","retry_after":60}`,
+			wantKind:  ErrSoftRate,
+			wantAfter: 60 * time.Second,
+		},
+		{
+			name:      "code=6004 限流 + retry_policy.retry_after 字符串",
+			body:      `{"code":6004,"msg":"model rate limit","retry_policy":{"retry_after":"90"}}`,
+			wantKind:  ErrSoftRate,
+			wantAfter: 90 * time.Second,
+		},
+		{
+			name:      "HTTP 200 业务错误也读响应头 Retry-After",
+			header:    http.Header{"Content-Type": []string{"application/json"}, "Retry-After": []string{"5"}},
+			body:      `{"code":429,"msg":"x"}`,
+			wantKind:  ErrSoftRate,
+			wantAfter: 5 * time.Second,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(func(r *http.Request) (*http.Response, error) {
+				if tc.header != nil {
+					return &http.Response{
+						StatusCode: 200,
+						Header:     tc.header,
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+					}, nil
+				}
+				return jsonResp(200, tc.body), nil
+			})
+			req, err := http.NewRequest(http.MethodPost, "https://chat.example/v2/chat", strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.doJSON(req)
+			var ue *Error
+			if !errors.As(err, &ue) {
+				t.Fatalf("want *Error, got %T %v", err, err)
+			}
+			if ue.Kind != tc.wantKind {
+				t.Errorf("Kind=%v want %v", ue.Kind, tc.wantKind)
+			}
+			if ue.RetryAfter != tc.wantAfter {
+				t.Errorf("RetryAfter=%v want %v", ue.RetryAfter, tc.wantAfter)
+			}
+			if ue.Status != 200 || ue.Msg == "" {
+				t.Errorf("status=%d msg=%q want 200 + non-empty Msg", ue.Status, ue.Msg)
+			}
+		})
+	}
+}
+
+// TestFrameKindWithCode 流内错误帧分类必须保留业务 code：旧实现只取 error.message
+// 交给 Classify(400, message)，丢掉 code 导致 11140/11102 等需要 code 参与判定的
+// 形态全部失效，且 miss 掉 msg 字段。修复后支持数字/字符串 code、message/msg/
+// displayMsg 字段与 error 字符串形态，未知普通消息保持原 Classify(400, message) 结果。
+func TestFrameKindWithCode(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    ErrKind
+	}{
+		{"nested numeric 11140 + message", `{"error":{"code":11140,"message":"request illegal"}}`, ErrAccountFault},
+		{"nested string 11140 + msg", `{"error":{"code":"11140","msg":"request illegal"}}`, ErrAccountFault},
+		{"nested 11102 model blocked", `{"error":{"code":11102,"message":"model [x] service info not found"}}`, ErrModelBlocked},
+		{"nested 12153 session dead", `{"error":{"code":12153,"message":"Offline user session not found"}}`, ErrSessionDead},
+		{"nested message only", `{"error":{"message":"some unknown minor glitch"}}`, ErrClient},
+		{"error string + top code", `{"code":11140,"error":"request illegal"}`, ErrAccountFault},
+		{"top-level code + msg", `{"code":11102,"msg":"model [x] service info not found"}`, ErrModelBlocked},
+		{"nested displayMsg fallback", `{"error":{"code":11140,"displayMsg":"request illegal"}}`, ErrAccountFault},
+		{"top 11140 overridden by inner zero code", `{"code":11140,"error":{"code":0,"message":"request illegal"}}`, ErrClient},
+		{"inner missing code falls back to top 11140", `{"code":11140,"error":{"message":"request illegal"}}`, ErrAccountFault},
+		{"zero code empty message", `{"error":{"code":0,"message":""}}`, ErrNone},
+		{"empty message no code", `{"error":{"message":""}}`, ErrNone},
+		{"non-json", `not json`, ErrNone},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FrameKind(tc.payload); got != tc.want {
+				t.Fatalf("FrameKind(%s)=%v want %v", tc.payload, got, tc.want)
+			}
+		})
+	}
+	// 内层 error.code=0 必须无条件覆盖顶层 code，不得误判为 ErrAccountFault。
+	if kind := FrameKind(`{"code":11140,"error":{"code":0,"message":"request illegal"}}`); kind == ErrAccountFault {
+		t.Fatal("inner error.code=0 should override top-level 11140, got ErrAccountFault")
+	}
+	// 信封构造后 IsAccountRestricted 双条件必须成立（11140 code + request illegal 文案）。
+	if !IsAccountRestricted(`{"code":11140,"msg":"request illegal"}`) {
+		t.Fatal("IsAccountRestricted envelope should match 11140 + request illegal")
+	}
+}

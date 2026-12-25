@@ -3,6 +3,7 @@ package pool
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -2237,5 +2238,566 @@ func TestResumeIdempotent(t *testing.T) {
 	}
 	if st, _ := p.Status("u1"); st.Paused {
 		t.Errorf("Paused 应仍为 false: %+v", st)
+	}
+}
+
+// TestSaveFailureKeepsDirtyForRetry 落盘失败后 dirty 必须置回 true：否则
+// dirty.Swap(false) 已清标记而写盘失败，这次变更将永久不再落盘。置回后下一个
+// flush 周期（或下一次 Flush）会重试，恢复可写路径即成功。
+func TestSaveFailureKeepsDirtyForRetry(t *testing.T) {
+	// 父路径是普通文件（非目录）→ MkdirAll/OpenFile 必失败，可靠触发落盘失败。
+	dir := t.TempDir()
+	block := filepath.Join(dir, "block")
+	if err := os.WriteFile(block, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := New(filepath.Join(block, "state.json"))
+	defer p.Close()
+	p.Add(&auth.Auth{UID: "u1"})
+	p.SetCredits("u1", 42, 0)
+	if !p.dirty.Load() {
+		t.Fatal("precondition: dirty 应为 true")
+	}
+	p.Flush()
+	if !p.dirty.Load() {
+		t.Fatal("落盘失败后 dirty 必须仍为 true（供下一次 flush 重试），got false")
+	}
+	p.mu.Lock()
+	fails := p.persistFails
+	p.mu.Unlock()
+	if fails == 0 {
+		t.Fatal("落盘失败应记录 persistFails")
+	}
+
+	// 换回可写目录 → 下一次 Flush 成功：dirty 清 false、persistFails 归零、内容落盘。
+	good := filepath.Join(t.TempDir(), "state.json")
+	p.mu.Lock()
+	p.stateFp = good
+	p.mu.Unlock()
+	p.Flush()
+	if p.dirty.Load() {
+		t.Fatal("落盘成功后 dirty 应清为 false")
+	}
+	p.mu.Lock()
+	fails = p.persistFails
+	p.mu.Unlock()
+	if fails != 0 {
+		t.Fatalf("落盘成功后 persistFails 应归零，got %d", fails)
+	}
+	raw, err := os.ReadFile(good)
+	if err != nil || !strings.Contains(string(raw), `"credits": 42`) {
+		t.Fatalf("state.json 未写入: err=%v raw=%s", err, raw)
+	}
+}
+
+// TestHealthyCountForRealm 按域统计健康账号数：区分 cn/global，排除 disabled、
+// paused、冷却与熔断，口径与 CountsDetailedForRealm 的 healthy 一致。
+func TestHealthyCountForRealm(t *testing.T) {
+	auth.SetGlobalEnabled(true)
+	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
+	p := New("")
+	p.Add(&auth.Auth{UID: "cn1", Domain: "www.codebuddy.cn"})
+	p.Add(&auth.Auth{UID: "cn2", Domain: "www.codebuddy.cn"})
+	p.Add(&auth.Auth{UID: "g1", Domain: "www.workbuddy.ai"})
+	p.Add(&auth.Auth{UID: "g2", Domain: "www.workbuddy.ai"})
+
+	if got := p.HealthyCountForRealm(""); got != 4 {
+		t.Fatalf("all healthy=%d want 4", got)
+	}
+	if got := p.HealthyCountForRealm("cn"); got != 2 {
+		t.Fatalf("cn healthy=%d want 2", got)
+	}
+	if got := p.HealthyCountForRealm("global"); got != 2 {
+		t.Fatalf("global healthy=%d want 2", got)
+	}
+
+	// 暂停/禁用/冷却/熔断各占一个号 → 两域健康数都归零。
+	if !p.Pause("cn1") {
+		t.Fatal("Pause(cn1) failed")
+	}
+	p.Disable("g1", "session dead")
+	p.Cooldown("cn2", CoolSoft, time.Hour, "429")
+	p.SetBreaker(1, time.Hour, time.Hour)
+	p.NoteError("g2") // 触发熔断
+	if got := p.HealthyCountForRealm("cn"); got != 0 {
+		t.Errorf("cn healthy=%d want 0（paused + 冷却）", got)
+	}
+	if got := p.HealthyCountForRealm("global"); got != 0 {
+		t.Errorf("global healthy=%d want 0（disabled + 熔断）", got)
+	}
+	if got := p.HealthyCountForRealm(""); got != 0 {
+		t.Errorf("all healthy=%d want 0", got)
+	}
+
+	// 与 CountsDetailedForRealm 的 healthy 口径逐域对照。
+	for _, realm := range []string{"", "cn", "global"} {
+		_, countsHealthy, _, _, _ := p.CountsDetailedForRealm(realm)
+		if got := p.HealthyCountForRealm(realm); got != countsHealthy {
+			t.Errorf("HealthyCountForRealm(%q)=%d want CountsDetailedForRealm healthy=%d", realm, got, countsHealthy)
+		}
+	}
+
+	// 仅模型级冷却不改变账号级 healthy 计数（与 CountsDetailedForRealm 同口径）。
+	p3 := New("")
+	p3.Add(&auth.Auth{UID: "m1"})
+	p3.CooldownSoftForModel("m1", time.Minute, time.Now().Add(time.Hour), "glm-5.3", "6004")
+	if got := p3.HealthyCountForRealm(""); got != 1 {
+		t.Errorf("模型级冷却不应影响 healthy 计数，got %d want 1", got)
+	}
+}
+
+func latencyAlmostEqual(a, b float64) bool {
+	return math.Abs(a-b) < 1e-9
+}
+
+func TestLatencyAwareDefaultOffKeepsWeights(t *testing.T) {
+	withNoPickGap(t)
+	p := New("")
+	if p.LatencyAware() {
+		t.Fatal("LatencyAware() default = true, want false")
+	}
+	p.Add(&auth.Auth{UID: "a_slow"})
+	p.Add(&auth.Auth{UID: "z_fast"})
+	p.SetCredits("a_slow", 100, 0)
+	p.SetCredits("z_fast", 100, 0)
+	now := time.Now()
+
+	p.mu.Lock()
+	beforeSlow := p.routingWeightOf(p.byUID["a_slow"], 100, now)
+	beforeFast := p.routingWeightOf(p.byUID["z_fast"], 100, now)
+	p.mu.Unlock()
+
+	p.NoteLatency("a_slow", 10000)
+	p.NoteLatency("z_fast", 1000)
+
+	p.mu.Lock()
+	afterSlow := p.routingWeightOf(p.byUID["a_slow"], 100, now)
+	afterFast := p.routingWeightOf(p.byUID["z_fast"], 100, now)
+	ref := latencyRefOf([]*entry{p.byUID["a_slow"], p.byUID["z_fast"]})
+	wSlow := p.routingWeightWithLatency(p.byUID["a_slow"], 100, now, ref)
+	wFast := p.routingWeightWithLatency(p.byUID["z_fast"], 100, now, ref)
+	p.mu.Unlock()
+	if afterSlow != beforeSlow || afterFast != beforeFast {
+		t.Fatalf("routingWeightOf changed while latency aware off: slow %v→%v fast %v→%v", beforeSlow, afterSlow, beforeFast, afterFast)
+	}
+	if wSlow != beforeSlow || wFast != beforeFast {
+		t.Fatalf("latency factor applied while off: slow=%v fast=%v want %v/%v", wSlow, wFast, beforeSlow, beforeFast)
+	}
+	// Pick 最终抽签也不受影响：等权时按 UID 升序取第一个（a_slow），不会因它慢而降权换号。
+	p.SetRandomSource(func(n int64) int64 { return 0 })
+	if got := p.Pick(); got == nil || got.UID != "a_slow" {
+		t.Fatalf("latency off pick=%v want a_slow", got)
+	}
+}
+
+func TestLatencyAwareRelativeWeights(t *testing.T) {
+	now := time.Now()
+	p := New("")
+	p.SetLatencyAware(true)
+	for _, uid := range []string{"fast", "mid", "slow", "new"} {
+		p.Add(&auth.Auth{UID: uid})
+		p.SetCredits(uid, 100, 0)
+	}
+	p.NoteLatency("fast", 1000)
+	p.NoteLatency("mid", 2000)
+	p.NoteLatency("slow", 4000)
+
+	p.mu.Lock()
+	all := []*entry{p.byUID["fast"], p.byUID["mid"], p.byUID["slow"], p.byUID["new"]}
+	ref := latencyRefOf(all)
+	if ref != 2000 {
+		p.mu.Unlock()
+		t.Fatalf("latencyRefOf=%v want 2000 (median of 1000/2000/4000, unsampled new excluded)", ref)
+	}
+	base := map[string]float64{}
+	factors := map[string]float64{}
+	weights := map[string]float64{}
+	for _, uid := range []string{"fast", "mid", "slow", "new"} {
+		e := p.byUID[uid]
+		base[uid] = p.routingWeightOf(e, 100, now)
+		factors[uid] = p.latencyFactorOf(e, ref, now)
+		weights[uid] = p.routingWeightWithLatency(e, 100, now, ref)
+	}
+	p.mu.Unlock()
+	if !latencyAlmostEqual(base["fast"], base["mid"]) || !latencyAlmostEqual(base["mid"], base["new"]) {
+		t.Fatalf("fixture base weights not equal: %v", base)
+	}
+	wantFactors := map[string]float64{"fast": 2.0, "mid": 1.0, "slow": 0.5, "new": 1.0}
+	for uid, want := range wantFactors {
+		if !latencyAlmostEqual(factors[uid], want) {
+			t.Errorf("%s factor=%v want %v", uid, factors[uid], want)
+		}
+		if !latencyAlmostEqual(weights[uid], base[uid]*want) {
+			t.Errorf("%s weight=%v want %v", uid, weights[uid], base[uid]*want)
+		}
+	}
+	if !(weights["fast"] > weights["slow"]) || !latencyAlmostEqual(weights["fast"], weights["slow"]*4) {
+		t.Errorf("fast/slow weights=%v/%v want 4:1", weights["fast"], weights["slow"])
+	}
+	if !latencyAlmostEqual(weights["new"], base["new"]) {
+		t.Errorf("unsampled new account weight=%v want base %v", weights["new"], base["new"])
+	}
+}
+
+func TestLatencyAwareEqualEwmaAndSingleSample(t *testing.T) {
+	now := time.Now()
+	p := New("")
+	p.SetLatencyAware(true)
+	p.Add(&auth.Auth{UID: "a"})
+	p.Add(&auth.Auth{UID: "b"})
+	p.SetCredits("a", 100, 0)
+	p.SetCredits("b", 100, 0)
+	p.NoteLatency("a", 3000)
+	p.NoteLatency("b", 3000)
+	p.mu.Lock()
+	ref := latencyRefOf([]*entry{p.byUID["a"], p.byUID["b"]})
+	fa := p.latencyFactorOf(p.byUID["a"], ref, now)
+	fb := p.latencyFactorOf(p.byUID["b"], ref, now)
+	wa := p.routingWeightOf(p.byUID["a"], 100, now)
+	wb := p.routingWeightOf(p.byUID["b"], 100, now)
+	wla := p.routingWeightWithLatency(p.byUID["a"], 100, now, ref)
+	wlb := p.routingWeightWithLatency(p.byUID["b"], 100, now, ref)
+	p.mu.Unlock()
+	if ref != 3000 || fa != 1.0 || fb != 1.0 {
+		t.Fatalf("equal ewma ref=%v factors=%v/%v want 3000/1/1", ref, fa, fb)
+	}
+	if wla != wa || wlb != wb {
+		t.Fatalf("equal ewma weights changed: %v/%v vs %v/%v", wla, wlb, wa, wb)
+	}
+
+	q := New("")
+	q.SetLatencyAware(true)
+	q.Add(&auth.Auth{UID: "sampled"})
+	q.Add(&auth.Auth{UID: "fresh"})
+	q.SetCredits("sampled", 100, 0)
+	q.SetCredits("fresh", 100, 0)
+	q.NoteLatency("sampled", 1000)
+	q.mu.Lock()
+	refOnlyOne := latencyRefOf([]*entry{q.byUID["sampled"], q.byUID["fresh"]})
+	fSampled := q.latencyFactorOf(q.byUID["sampled"], refOnlyOne, now)
+	fFresh := q.latencyFactorOf(q.byUID["fresh"], refOnlyOne, now)
+	baseSampled := q.routingWeightOf(q.byUID["sampled"], 100, now)
+	baseFresh := q.routingWeightOf(q.byUID["fresh"], 100, now)
+	wSampled := q.routingWeightWithLatency(q.byUID["sampled"], 100, now, refOnlyOne)
+	wFresh := q.routingWeightWithLatency(q.byUID["fresh"], 100, now, refOnlyOne)
+	q.mu.Unlock()
+	if refOnlyOne != 0 {
+		t.Fatalf("ref with one sample=%v want 0", refOnlyOne)
+	}
+	if fSampled != 1.0 || fFresh != 1.0 || wSampled != baseSampled || wFresh != baseFresh {
+		t.Fatalf("one-sample pool should keep base weights: ref=%v factors=%v/%v weights=%v/%v base=%v/%v",
+			refOnlyOne, fSampled, fFresh, wSampled, wFresh, baseSampled, baseFresh)
+	}
+}
+
+func TestLatencyAwareTwoSampleMedianAndFactorClamps(t *testing.T) {
+	now := time.Now()
+	p := New("")
+	p.SetLatencyAware(true)
+	for _, uid := range []string{"fast", "slow"} {
+		p.Add(&auth.Auth{UID: uid})
+		p.SetCredits(uid, 100, 0)
+	}
+	p.NoteLatency("fast", 1000)
+	p.NoteLatency("slow", 8000)
+	p.mu.Lock()
+	ref := latencyRefOf([]*entry{p.byUID["fast"], p.byUID["slow"]})
+	fFast := p.latencyFactorOf(p.byUID["fast"], ref, now)
+	fSlow := p.latencyFactorOf(p.byUID["slow"], ref, now)
+	wFast := p.routingWeightWithLatency(p.byUID["fast"], 100, now, ref)
+	wSlow := p.routingWeightWithLatency(p.byUID["slow"], 100, now, ref)
+	p.mu.Unlock()
+	if !latencyAlmostEqual(ref, 4500) {
+		t.Fatalf("two-sample median ref=%v want 4500", ref)
+	}
+	if !latencyAlmostEqual(fFast, 2.0) { // 4500/1000=4.5 → 上限夹到 2.0
+		t.Fatalf("fast factor=%v want clamped 2.0", fFast)
+	}
+	if !latencyAlmostEqual(fSlow, 4500.0/8000.0) { // 0.5625
+		t.Fatalf("slow factor=%v want 0.5625", fSlow)
+	}
+	if !(wFast > wSlow*3) {
+		t.Fatalf("fast weight=%v should dominate slow=%v (~3.56:1)", wFast, wSlow)
+	}
+
+	// 极端慢号：ref=1000 时 100000ms 的号因子被夹到下限 0.2（保留半开试探，不归零）。
+	q := New("")
+	q.SetLatencyAware(true)
+	for _, uid := range []string{"a", "b", "c"} {
+		q.Add(&auth.Auth{UID: uid})
+		q.SetCredits(uid, 100, 0)
+	}
+	q.NoteLatency("a", 1000)
+	q.NoteLatency("b", 1000)
+	q.NoteLatency("c", 100000)
+	q.mu.Lock()
+	refMin := latencyRefOf([]*entry{q.byUID["a"], q.byUID["b"], q.byUID["c"]})
+	fExtreme := q.latencyFactorOf(q.byUID["c"], refMin, now)
+	fBase := q.latencyFactorOf(q.byUID["a"], refMin, now)
+	q.mu.Unlock()
+	if refMin != 1000 || fBase != 1.0 {
+		t.Fatalf("min-clamp fixture ref=%v baseFactor=%v want 1000/1", refMin, fBase)
+	}
+	if !latencyAlmostEqual(fExtreme, 0.2) {
+		t.Fatalf("extreme slow factor=%v want floor 0.2", fExtreme)
+	}
+
+	// 上限验证：ref=100000 时 1000ms 的快号因子被夹到 2.0（不放大到 100）。
+	r := New("")
+	r.SetLatencyAware(true)
+	for _, uid := range []string{"fast", "slow1", "slow2"} {
+		r.Add(&auth.Auth{UID: uid})
+		r.SetCredits(uid, 100, 0)
+	}
+	r.NoteLatency("fast", 1000)
+	r.NoteLatency("slow1", 100000)
+	r.NoteLatency("slow2", 100000)
+	r.mu.Lock()
+	refMax := latencyRefOf([]*entry{r.byUID["fast"], r.byUID["slow1"], r.byUID["slow2"]})
+	fCap := r.latencyFactorOf(r.byUID["fast"], refMax, now)
+	r.mu.Unlock()
+	if refMax != 100000 || !latencyAlmostEqual(fCap, 2.0) {
+		t.Fatalf("max-clamp ref=%v fastFactor=%v want 100000/2.0", refMax, fCap)
+	}
+}
+
+func TestLatencyAwareExpiringAccountExempt(t *testing.T) {
+	now := time.Now()
+	p := New("")
+	p.SetLatencyAware(true)
+	// New 默认 preferExpiring=true。
+	for _, uid := range []string{"fast", "mid", "slow"} {
+		p.Add(&auth.Auth{UID: uid})
+		p.SetCredits(uid, 100, 0)
+	}
+	p.SetCreditsDetailed("slow", 100, 100, 100, now.Add(time.Hour), 100)
+	p.NoteLatency("fast", 1000)
+	p.NoteLatency("mid", 2000)
+	p.NoteLatency("slow", 4000)
+
+	p.mu.Lock()
+	all := []*entry{p.byUID["fast"], p.byUID["mid"], p.byUID["slow"]}
+	ref := latencyRefOf(all)
+	baseSlow := p.routingWeightOf(p.byUID["slow"], 100, now)
+	factorExempt := p.latencyFactorOf(p.byUID["slow"], ref, now)
+	weightExempt := p.routingWeightWithLatency(p.byUID["slow"], 100, now, ref)
+	plainSlowBase := p.weightOf(p.byUID["slow"], 100, now)
+	p.mu.Unlock()
+	if ref != 2000 {
+		t.Fatalf("fixture ref=%v want 2000", ref)
+	}
+	if factorExempt != 1.0 || weightExempt != baseSlow {
+		t.Fatalf("expiring slow account not exempt: factor=%v weight=%v base=%v", factorExempt, weightExempt, baseSlow)
+	}
+	// 仍保留临期加权：baseSlow 本身已含 expiringVirtualSlots。
+	if !latencyAlmostEqual(baseSlow, plainSlowBase*expiringVirtualSlots) {
+		t.Fatalf("expiring virtual weight lost: %v want %v", baseSlow, plainSlowBase*expiringVirtualSlots)
+	}
+
+	// 关闭 preferExpiring 后不再豁免，慢号按公式降到 0.5。
+	p.SetPreferExpiring(false)
+	p.mu.Lock()
+	factorNoPref := p.latencyFactorOf(p.byUID["slow"], ref, now)
+	p.mu.Unlock()
+	if !latencyAlmostEqual(factorNoPref, 0.5) {
+		t.Fatalf("without preferExpiring factor=%v want 0.5", factorNoPref)
+	}
+}
+
+func TestNoteLatencyEWMAAndStatus(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{UID: "u2"})
+	if p.dirty.Load() {
+		t.Fatal("fresh pool unexpectedly dirty")
+	}
+	if p.LatencyAware() {
+		t.Fatal("default latency aware should be false")
+	}
+	p.NoteLatency("", 1000)
+	p.NoteLatency("u1", 0)
+	p.NoteLatency("u1", -50)
+	p.NoteLatency("missing", 1000)
+	if p.dirty.Load() {
+		t.Fatal("ignored NoteLatency must not mark dirty")
+	}
+	p.mu.RLock()
+	if p.byUID["u1"].latencySamples != 0 || p.byUID["u1"].latencyEwmaMs != 0 {
+		p.mu.RUnlock()
+		t.Fatal("ignored NoteLatency changed sample state")
+	}
+	p.mu.RUnlock()
+
+	p.NoteLatency("u1", 1000)
+	if p.dirty.Load() {
+		t.Fatal("NoteLatency must not mark dirty (runtime metric, no state.json write)")
+	}
+	st, ok := p.Status("u1")
+	if !ok || st.LatencyEwmaMs != 1000 {
+		t.Fatalf("first sample ewma=%v ok=%v want 1000", st.LatencyEwmaMs, ok)
+	}
+	p.NoteLatency("u1", 2000) // 0.3*2000 + 0.7*1000 = 1300
+	st, _ = p.Status("u1")
+	if !latencyAlmostEqual(st.LatencyEwmaMs, 1300) {
+		t.Fatalf("second sample ewma=%v want 1300", st.LatencyEwmaMs)
+	}
+	p.NoteLatency("u1", 1000) // 0.3*1000 + 0.7*1300 = 1210
+	st, _ = p.Status("u1")
+	if !latencyAlmostEqual(st.LatencyEwmaMs, 1210) {
+		t.Fatalf("third sample ewma=%v want 1210", st.LatencyEwmaMs)
+	}
+	p.mu.RLock()
+	samples := p.byUID["u1"].latencySamples
+	u2Samples := p.byUID["u2"].latencySamples
+	p.mu.RUnlock()
+	if samples != 3 || u2Samples != 0 {
+		t.Fatalf("samples u1=%d u2=%d want 3/0", samples, u2Samples)
+	}
+	if p.dirty.Load() {
+		t.Fatal("NoteLatency must leave dirty=false")
+	}
+	// List() 也透出同一个运行态 EWMA。
+	found := false
+	for _, s := range p.List() {
+		if s.UID == "u1" {
+			found = true
+			if !latencyAlmostEqual(s.LatencyEwmaMs, 1210) {
+				t.Fatalf("List() latency_ewma_ms=%v want 1210", s.LatencyEwmaMs)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("u1 missing from List()")
+	}
+	p.SetLatencyAware(true)
+	if !p.LatencyAware() {
+		t.Fatal("LatencyAware()=false after SetLatencyAware(true)")
+	}
+	if s, _ := p.Status("u1"); !latencyAlmostEqual(s.LatencyEwmaMs, 1210) {
+		t.Fatalf("Status after toggle latency_ewma_ms=%v want 1210", s.LatencyEwmaMs)
+	}
+	p.SetLatencyAware(false)
+	if p.LatencyAware() {
+		t.Fatal("LatencyAware()=true after SetLatencyAware(false)")
+	}
+}
+
+func TestLatencyAwareConcurrentToggleAndList(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{UID: "u2"})
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				p.SetLatencyAware((g+i)%2 == 0)
+				p.NoteLatency("u1", int64(1000+i))
+				p.NoteLatency("u2", int64(2000+i))
+				_ = p.LatencyAware()
+				_ = p.List()
+				_, _ = p.Status("u1")
+				_ = p.Pick()
+			}
+		}(g)
+	}
+	wg.Wait()
+	p.SetLatencyAware(true)
+	if !p.LatencyAware() {
+		t.Fatal("LatencyAware()=false after final SetLatencyAware(true)")
+	}
+	st, ok := p.Status("u1")
+	if !ok || st.LatencyEwmaMs <= 0 {
+		t.Fatalf("u1 latency_ewma_ms=%v ok=%v want >0", st.LatencyEwmaMs, ok)
+	}
+	if st2, ok := p.Status("u2"); !ok || st2.LatencyEwmaMs <= 0 {
+		t.Fatalf("u2 latency_ewma_ms=%v ok=%v want >0", st2.LatencyEwmaMs, ok)
+	}
+	list := p.List()
+	if len(list) != 2 {
+		t.Fatalf("List len=%d want 2", len(list))
+	}
+	for _, s := range list {
+		if s.LatencyEwmaMs <= 0 {
+			t.Fatalf("List %s latency_ewma_ms=%v want >0", s.UID, s.LatencyEwmaMs)
+		}
+	}
+}
+
+func TestLatencyAwarePickFinalWeightUsesFactor(t *testing.T) {
+	withNoPickGap(t)
+	build := func(enabled bool) *Pool {
+		p := New("")
+		p.Add(&auth.Auth{UID: "a_fast"})
+		p.Add(&auth.Auth{UID: "z_slow"})
+		p.SetCredits("a_fast", 100, 0)
+		p.SetCredits("z_slow", 100, 0)
+		p.NoteLatency("a_fast", 1000)
+		p.NoteLatency("z_slow", 8000)
+		p.SetLatencyAware(enabled)
+		// 基础权重各 16（credits 100/100*10 + 1 + 从未使用 idle 5）；
+		// 取 r=20e6：关闭时等权 16/32 落在第二个号 z_slow；开启时
+		// a_fast 因子 2.0 → 权重 32、z_slow 因子 0.5625 → 权重 9（总 41），
+		// r=20e6 < 32e6 命中 a_fast——若 pickWeighted 未乘延迟因子会选 z_slow。
+		p.SetRandomSource(func(n int64) int64 { return 20_000_000 })
+		return p
+	}
+	off := build(false)
+	if got := off.Pick(); got == nil || got.UID != "z_slow" {
+		t.Fatalf("latency off pick=%v want z_slow (equal weights, r in second slice)", got)
+	}
+	on := build(true)
+	if got := on.Pick(); got == nil || got.UID != "a_fast" {
+		t.Fatalf("latency on pick=%v want a_fast (final weighted draw must apply latency factor)", got)
+	}
+}
+
+// TestPickWeightedWithLatRefUsesProvidedRef 验证 pickWeightedWithLatRef 直接使用
+// 外部传入的 latRef、不再按传入子集重算：两个号 EWMA 为 1000/4000，传 latRef=1000
+// 时 fast 因子 1.0、slow 因子 0.25 → 权重 16:4（与 routingWeightWithLatency 直接
+// 计算一致）；若内部重算中位数 latRef=2500 则权重变为 32:10，抽签边界 r=16e6
+// 会落到 fast 而非 slow（故用 r=fastTicks 选到 slow 反证外部 latRef 生效）。
+func TestPickWeightedWithLatRefUsesProvidedRef(t *testing.T) {
+	p := New("")
+	p.SetLatencyAware(true)
+	p.Add(&auth.Auth{UID: "fast"})
+	p.Add(&auth.Auth{UID: "slow"})
+	p.SetCredits("fast", 100, 0)
+	p.SetCredits("slow", 100, 0)
+	p.NoteLatency("fast", 1000)
+	p.NoteLatency("slow", 4000)
+	now := time.Now()
+
+	p.mu.RLock()
+	cands := []*entry{p.byUID["fast"], p.byUID["slow"]}
+	wFast := p.routingWeightWithLatency(p.byUID["fast"], 100, now, 1000)
+	wSlow := p.routingWeightWithLatency(p.byUID["slow"], 100, now, 1000)
+	p.mu.RUnlock()
+	if !latencyAlmostEqual(wFast, 16) || !latencyAlmostEqual(wSlow, 4) {
+		t.Fatalf("routingWeightWithLatency(latRef=1000): fast=%v slow=%v want 16/4", wFast, wSlow)
+	}
+	const scale = 1_000_000
+	fastTicks := int64(wFast * scale)
+	slowTicks := int64(wSlow * scale)
+
+	p.SetRandomSource(func(n int64) int64 { return 0 })
+	if got := p.pickWeightedWithLatRef(cands, 1000); got == nil || got.a.UID != "fast" {
+		t.Fatalf("latRef=1000 r=0 pick=%v want fast", got)
+	}
+	p.SetRandomSource(func(n int64) int64 { return fastTicks })
+	if got := p.pickWeightedWithLatRef(cands, 1000); got == nil || got.a.UID != "slow" {
+		t.Fatalf("latRef=1000 r=%d pick=%v want slow（fastTicks=%d slowTicks=%d，权重须与 routingWeightWithLatency 一致）",
+			fastTicks, got, fastTicks, slowTicks)
+	}
+}
+
+func TestLatencyAwareDoesNotAffectOrderedStrategies(t *testing.T) {
+	p := orderedPool(t, RoundRobin)
+	p.SetLatencyAware(true)
+	p.NoteLatency("a", 100000)
+	p.NoteLatency("b", 1000)
+	for i := 0; i < 3; i++ {
+		wantPick(t, p, nil, "m", "cn", string(rune('a'+i)))
 	}
 }

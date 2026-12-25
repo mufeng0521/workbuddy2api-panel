@@ -70,13 +70,18 @@
     "passthrough_ip": false
   },
   "features": {
-    "sanitize_blacklist_fingerprints": true
+    "_comment": "strict_enterprise_session_gate: 默认 false = enterpriseId 为空的个人号即便 token 带 enterprise_switch 也正常做成长/连登/活跃/旅行任务；设 true 恢复按 token_source 跳过切换会话的旧行为（真企业号始终跳过）。sanitize_extra_features: 追加预检触发子串（空串忽略）；sanitize_extra_rewrites: 追加正则替换规则 [{\"pattern\":\"正则\",\"replace\":\"替换文本\"}]，支持 $1 捕获组（字面 $ 用 $$）与空串删除；仅当 sanitize_blacklist_fingerprints=true 时执行；拒绝空模式与能匹配空串的零宽正则（如 ^、a*），非法正则拒绝保存且不影响线上旧规则；通过 POST /panel/api/config 保存热生效，或修改 config.json 后重启生效（面板配置表单暂未提供输入框）",
+    "sanitize_blacklist_fingerprints": true,
+    "strict_enterprise_session_gate": false,
+    "sanitize_extra_features": [],
+    "sanitize_extra_rewrites": []
   },
   "models": {
     "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。",
     "hidden": []
   },
   "prompt": {
+    "_comment": "prompt.mode 与 prompt.file 在启动装配期注入，修改后需重启进程生效；当前面板配置表单暂未提供输入框，可改 config.json 或调 POST /panel/api/config",
     "mode": "passthrough",
     "file": ""
   },
@@ -108,7 +113,8 @@
     "cost_explore_interval": "30m",
     "fallback_probe_window": "30s",
     "credit_floor": 100,
-    "cross_domain_fallback": false
+    "cross_domain_fallback": false,
+    "latency_aware_enabled": false
   },
   "session_sticky": {
     "enabled": true,

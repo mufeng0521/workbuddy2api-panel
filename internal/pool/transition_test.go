@@ -178,3 +178,52 @@ func TestTransitionReviveUnfreezesHardCooling(t *testing.T) {
 		t.Errorf("余额恢复应解冻 CoolHard：until=%v kind=%v reason=%q", until, kind, reason)
 	}
 }
+
+// TestReviveClearsDegradeState 人工复活（Revive）属全清：必须清掉连败降权截止
+// degradeUntil 与连败计数 consecutiveFails（线上实测旧 Revive 漏清后复活仍被压制 10m）。
+func TestReviveClearsDegradeState(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.SetDegrade(2, 10*time.Minute, time.Hour)
+	p.NoteFailures("u1")
+	p.NoteFailures("u1") // 达到阈值 2 → 触发连败降权
+
+	_, _, cBefore, _, _ := p.CountsDetailed()
+	if cBefore != 1 {
+		t.Fatalf("Revive 前应处于降权不可用（cooling=1），实际 cooling=%d", cBefore)
+	}
+	p.Revive("u1")
+	_, hAfter, cAfter, _, _ := p.CountsDetailed()
+	if hAfter != 1 || cAfter != 0 {
+		t.Fatalf("Revive 后应立即恢复可服务（healthy=1 cooling=0），实际 healthy=%d cooling=%d", hAfter, cAfter)
+	}
+	for _, st := range p.List() {
+		if st.DegradeUntil.After(time.Now()) || st.ConsecutiveFails != 0 {
+			t.Errorf("Revive 后残留降权状态：DegradeUntil=%v ConsecutiveFails=%d", st.DegradeUntil, st.ConsecutiveFails)
+		}
+	}
+}
+
+// TestStatusCoolingIncludesDegradeUntil Status.Cooling 与顶层汇总 cooling 口径一致：
+// 仅连败降权（degradeUntil 未来）未到期时两者都为真；Disabled 不算 Cooling。
+func TestStatusCoolingIncludesDegradeUntil(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.SetDegrade(1, 10*time.Minute, time.Hour)
+	p.NoteFailures("u1")
+
+	_, _, cSummary, _, _ := p.CountsDetailed()
+	sts := p.List()
+	if len(sts) != 1 || !sts[0].Cooling || cSummary != 1 {
+		t.Fatalf("仅降权期未到时 Status.Cooling 与汇总 cooling 应同时为 true：Status.Cooling=%v summaryCooling=%d", sts[0].Cooling, cSummary)
+	}
+	if sts[0].CoolRemaining <= 0 || sts[0].CoolKind != "soft_rate" {
+		t.Errorf("仅降权时 CoolKind 应为 soft 且 CoolRemaining>0，实际 kind=%q remaining=%d", sts[0].CoolKind, sts[0].CoolRemaining)
+	}
+	p.Revive("u1")
+	p.Disable("u1", "manual")
+	_, _, cSummaryDis, dSummary, _ := p.CountsDetailed()
+	if sts = p.List(); sts[0].Cooling || cSummaryDis != 0 || dSummary != 1 {
+		t.Errorf("Disabled 账号不应计入 Cooling：Status.Cooling=%v summaryCooling=%d disabled=%d", sts[0].Cooling, cSummaryDis, dSummary)
+	}
+}

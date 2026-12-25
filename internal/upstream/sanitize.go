@@ -6,8 +6,10 @@
 package upstream
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 )
 
 // sanitizeFeatures 特征预检：任一命中才进入净化（strings.Contains 快速路径，
@@ -78,6 +80,88 @@ var sanitizeRewrites = [][2]string{
 	},
 }
 
+// SanitizeRewriteRule 一条自定义净化正则替换规则：Pattern 为正则表达式（支持 (?i) 等），
+// 拒绝空模式与能匹配空串的零宽正则（如 "^"、"a*"、`\s*`）；Replace 为替换文本
+// （允许空串表示删除，支持 $1 捕获组引用，字面 $ 写作 $$）。
+type SanitizeRewriteRule struct {
+	Pattern string `json:"pattern"`
+	Replace string `json:"replace"`
+}
+
+// sanitizeExtraRule 编译后的额外规则（RegExp 只读并发安全）。
+type sanitizeExtraRule struct {
+	re      *regexp.Regexp
+	replace string
+}
+
+// sanitizeExtraSnapshot 额外净化规则的不可变快照：features 为追加预检子串，
+// rules 为编译后的正则替换表。整块不可变，通过 atomic.Pointer 原子切换。
+type sanitizeExtraSnapshot struct {
+	features []string
+	rules    []sanitizeExtraRule
+}
+
+// sanitizeExtra 进程级额外净化规则快照（与 SanitizeFingerprints 全局语义一致：
+// 作用于所有出站请求）。默认 nil = 不启用任何额外规则，热路径只多一次原子读。
+var sanitizeExtra atomic.Pointer[sanitizeExtraSnapshot]
+
+// compileSanitizeExtra 校验并编译额外规则为不可变快照（不改全局状态）。
+func compileSanitizeExtra(features []string, rewrites []SanitizeRewriteRule) (*sanitizeExtraSnapshot, error) {
+	snap := &sanitizeExtraSnapshot{}
+	for _, f := range features {
+		if strings.TrimSpace(f) == "" {
+			continue // 空串/纯空白 feature 会让 strings.Contains 恒真，必须过滤
+		}
+		snap.features = append(snap.features, f)
+	}
+	for i, rw := range rewrites {
+		if strings.TrimSpace(rw.Pattern) == "" {
+			return nil, fmt.Errorf("rule %d: empty pattern", i)
+		}
+		re, err := regexp.Compile(rw.Pattern)
+		if err != nil {
+			return nil, fmt.Errorf("rule %d (%q): %w", i, rw.Pattern, err)
+		}
+		// 能匹配空串的正则（零宽模式如 "^"、"a*"）必须拒绝：MatchString 恒真会让
+		// 预检零分配失效，ReplaceAllString 还会在每个字符间隙插入替换串
+		// （"abc" → "XaXbXcX"），毁坏 tool_calls JSON 参数。
+		if re.MatchString("") {
+			return nil, fmt.Errorf("sanitize_extra_rewrites[%d] pattern %q matches empty string (zero-width patterns can corrupt payloads); refuse", i, rw.Pattern)
+		}
+		snap.rules = append(snap.rules, sanitizeExtraRule{re: re, replace: rw.Replace})
+	}
+	if len(snap.features) == 0 && len(snap.rules) == 0 {
+		snap = nil
+	}
+	return snap, nil
+}
+
+// ValidateSanitizeExtra 校验额外净化配置（只预编译测试，不改全局状态）。
+// features 中 trim 后为空的项被忽略；rewrites 每条 Pattern trim 后为空报
+// "empty pattern"，正则语法错误或能匹配空串的零宽正则返回带序号与模式串的
+// error。Replace 不限（支持 $1 捕获组引用，字面 $ 用 $$）。
+func ValidateSanitizeExtra(features []string, rewrites []SanitizeRewriteRule) error {
+	_, err := compileSanitizeExtra(features, rewrites)
+	return err
+}
+
+// SetSanitizeExtra 原子替换额外净化规则（features 追加预检子串 + rewrites 正则
+// 替换规则）。先完整校验/编译，任何一条非法（空模式、语法错误、能匹配空串的
+// 零宽正则）则返回 error 且保持当前生效中的旧规则不变；全部合法才用不可变快照
+// 替换全局。传 nil/空规则等价于清空额外规则。
+//
+// 规则顺序：内置 sanitizeRewrites 先执行，额外 rewrites 在内置规则之后按配置
+// 顺序执行，最后统一 TrimSpace。额外规则为进程级，与指纹脱敏开关一致作用于
+// 所有出站请求（需先命中内置或额外预检特征才进入净化，额外正则匹配本身也是预检）。
+func SetSanitizeExtra(features []string, rewrites []SanitizeRewriteRule) error {
+	snap, err := compileSanitizeExtra(features, rewrites)
+	if err != nil {
+		return err
+	}
+	sanitizeExtra.Store(snap)
+	return nil
+}
+
 // sanitizeText 单段文本净化：预检不中 → 返回原串（零分配）。
 func sanitizeText(text string) string {
 	if !hasFingerprint(text) {
@@ -98,6 +182,11 @@ func sanitizeText(text string) string {
 	}
 	// 兜底：键值形态已在上面整段删除，这里只剩裸键名（引用/示例文本形态）。
 	text = sanitizeBareHdrRe.ReplaceAllString(text, "x-anthropic-billing-hdr")
+	if extra := sanitizeExtra.Load(); extra != nil {
+		for _, r := range extra.rules {
+			text = r.re.ReplaceAllString(text, r.replace)
+		}
+	}
 	return strings.TrimSpace(text)
 }
 
@@ -106,13 +195,31 @@ func sanitizeText(text string) string {
 // Contains 大小写敏感、sanitizeHdrRe 要求冒号——两者都会漏掉「混合大小写 + 裸键名」，
 // 必须再用不要求冒号的 (?i) 正则兜底（sanitizeBareHdrRe），否则整条净化被跳过。
 // sanitizeBareHdrRe 不要求冒号，是 sanitizeHdrRe 的超集，故无需再单独匹配后者。
+// 额外规则未配置（snapshot == nil）时只多一次原子读，保持原有零分配路径。
 func hasFingerprint(text string) bool {
 	for _, f := range sanitizeFeatures {
 		if strings.Contains(text, f) {
 			return true
 		}
 	}
-	return sanitizeBareHdrRe.MatchString(text)
+	if sanitizeBareHdrRe.MatchString(text) {
+		return true
+	}
+	extra := sanitizeExtra.Load()
+	if extra == nil {
+		return false
+	}
+	for _, f := range extra.features {
+		if strings.Contains(text, f) {
+			return true
+		}
+	}
+	for _, r := range extra.rules {
+		if r.re.MatchString(text) {
+			return true
+		}
+	}
+	return false
 }
 
 // sanitizeContent 兼容字符串与多模态数组；只动 text part，image 等 part 不动。
@@ -214,6 +321,38 @@ func sanitizeMessages(messages []any) bool {
 			if sanitizeToolCalls(tc) {
 				changed = true
 			}
+		}
+	}
+	return changed
+}
+
+// sanitizeTools 净化顶层 tools[].function.description 文本。
+//
+// 工具描述同样会被上游按 request body 逐字审核，只洗 messages 会漏掉这里的
+// 模板指纹。边界严格限定在 description 字符串：name / parameters 结构、字段名、
+// enum 值等一律不动（schema 校验与工具选择依赖原样定义）。
+func sanitizeTools(v any) bool {
+	tools, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	for _, raw := range tools {
+		tool, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, ok := tool["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		desc, ok := fn["description"].(string)
+		if !ok {
+			continue
+		}
+		if s := sanitizeText(desc); s != desc {
+			fn["description"] = s
+			changed = true
 		}
 	}
 	return changed

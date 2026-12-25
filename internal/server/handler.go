@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -52,7 +53,8 @@ type Config struct {
 	// nil 时回退静态字段（测试与裸用场景）。
 	Live *livecfg.Holder
 
-	// PromptMode "custom"（网关用自有提示词替换 system）/ "passthrough"（透传）。
+	// PromptMode "custom"（网关用自有提示词替换 system）/ "append"（保留客户端 system
+	// 并追加网关提示词）/ "passthrough"（透传客户端原始 system，缺省）。
 	PromptMode string
 	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
 	PromptText string
@@ -93,6 +95,10 @@ type Config struct {
 	// 来自 logging.request_client_info（缺省 true）；关闭时 reqlog 事件的来源字段
 	// 保持为空，归档与面板都不出现来源信息。
 	RecordClientInfo bool
+
+	// MaxPayloadBytes 入站请求体上限（字节）；<=0（默认）= 不设网关侧上限；
+	// >0 = 超限返回 413 request_too_large。
+	MaxPayloadBytes int64
 }
 
 // loadLive 返回当前运行期快照；Live 为 nil 时用静态字段合成。
@@ -135,6 +141,122 @@ const accountFaultCooldown = 10 * time.Minute
 // 返回 2xx 也不带本标识，宿主据此可识别"假成功"。
 const ServiceName = "workbuddy2api"
 
+// 懒刷新退避闸：refresh 端点被上游限流时，窗口内不再打 auth 接口。
+// 下限 60s 严格大于池的全冷却兜底探测窗口（默认 30s），避免退避期内并发请求
+// 立刻把刚 refresh 失败的号捞回来重刷 token。
+const (
+	refreshBackoffMin = 60 * time.Second
+	refreshBackoffMax = 10 * time.Minute
+)
+
+// 11140 账号风控连坐退避闸的退避参数：首次 60s，30m 内再次触发翻倍，封顶 10m；
+// 超过 30m 未触发则重置回 60s（对齐 misakano 的退避 + 平静清零口径）。
+const (
+	restrictionBackoffBase = 60 * time.Second
+	restrictionBackoffMax  = 10 * time.Minute
+	restrictionCalmWindow  = 30 * time.Minute
+)
+
+// selfHealThrottle 同一 (realm, model) 触发 11102 负缓存自愈的最小间隔。
+const selfHealThrottle = 5 * time.Minute
+
+// restrictionGate 按 realm 隔离的 11140 风控连坐退避闸（零值可用）。
+// 单请求/跨请求 60s 滑动窗口内按不同 UID 数累计 11140 账号限制命中，达到阈值后
+// 给该域设置退避窗口，窗口内后续请求直接 503 快速失败，不再选号/打上游。
+type restrictionGate struct {
+	mu     sync.Mutex
+	until  map[string]time.Time            // realm → 退避截止
+	lastAt map[string]time.Time            // realm → 最近一次触发时刻（用于翻倍/平静清零）
+	hits   map[string]map[string]time.Time // realm → uid → 最近一次 11140 命中时刻
+}
+
+// restrictionHitWindow 11140 命中计数滑动窗口：窗口内按不同 UID 数累计。
+const restrictionHitWindow = 60 * time.Second
+
+func (g *restrictionGate) active(realm string, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return now.Before(g.until[realm])
+}
+
+// restrictionThreshold 按域当前健康号数决定触发连坐闸所需的窗口内不同 UID 数：
+//   - healthy<=2：1 个即触发（小池不能拿仅剩的独苗去撞 11140）；
+//   - healthy<=4：2 个触发；
+//   - healthy>4 ：max(2, healthy/10)。
+func restrictionThreshold(healthyBefore int) int {
+	switch {
+	case healthyBefore <= 2:
+		return 1
+	case healthyBefore <= 4:
+		return 2
+	default:
+		threshold := healthyBefore / 10
+		if threshold < 2 {
+			threshold = 2
+		}
+		return threshold
+	}
+}
+
+// trigger 直接触发指定域的连坐退避（锁外入口，供单测/内部复用）。
+func (g *restrictionGate) trigger(realm string, now time.Time) time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.triggerLocked(realm, now)
+}
+
+// triggerLocked 触发指定域退避并推进翻倍状态；调用方必须已持 g.mu。
+func (g *restrictionGate) triggerLocked(realm string, now time.Time) time.Duration {
+	if g.until == nil {
+		g.until = map[string]time.Time{}
+	}
+	if g.lastAt == nil {
+		g.lastAt = map[string]time.Time{}
+	}
+	d := restrictionBackoffBase
+	if last, ok := g.lastAt[realm]; ok && now.Sub(last) <= restrictionCalmWindow {
+		prev := restrictionBackoffBase
+		if u, ok := g.until[realm]; ok && u.After(last) {
+			prev = u.Sub(last)
+		}
+		d = prev * 2
+		if d > restrictionBackoffMax {
+			d = restrictionBackoffMax
+		}
+	}
+	g.lastAt[realm] = now
+	g.until[realm] = now.Add(d)
+	return d
+}
+
+// noteAndCheck 记录一次 11140 账号限制命中（realm 为账号真实服务域，uid 为命中账号），
+// 按 60s 滑动窗口内的不同 UID 数判断是否触发连坐闸。触发时设置该域退避并清空该域
+// 窗口计数，返回 (true, 本次退避时长)；未触发返回 (false, 0)。
+func (g *restrictionGate) noteAndCheck(realm, uid string, now time.Time, healthyBefore int) (bool, time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.hits == nil {
+		g.hits = map[string]map[string]time.Time{}
+	}
+	bucket := g.hits[realm]
+	if bucket == nil {
+		bucket = map[string]time.Time{}
+		g.hits[realm] = bucket
+	}
+	for u, t := range bucket {
+		if now.Sub(t) > restrictionHitWindow {
+			delete(bucket, u)
+		}
+	}
+	bucket[uid] = now // 同 uid 窗口内重复命中只更新时间，不重复计数
+	if len(bucket) < restrictionThreshold(healthyBefore) {
+		return false, 0
+	}
+	d := g.triggerLocked(realm, now)
+	delete(g.hits, realm)
+	return true, d
+}
+
 // Handler 主路由。
 type Handler struct {
 	cfg     Config
@@ -143,6 +265,14 @@ type Handler struct {
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
+	// refreshBackoffUntil 进程级懒刷新退避闸（UnixNano，0 = 未激活）。
+	// refresh 端点限流/Retry-After 时置位，窗口内不再打上游 auth 接口。
+	refreshBackoffUntil atomic.Int64
+	// restrict 11140 账号风控连坐退避闸（按 realm 隔离）。
+	restrict restrictionGate
+	// 11102 模型负缓存全池自愈节流（key = realm + "\x00" + bareModel）。
+	selfHealMu   sync.Mutex
+	lastSelfHeal map[string]time.Time
 }
 
 // NewHandler 构建 handler。
@@ -157,9 +287,19 @@ func NewHandler(cfg Config) *Handler {
 		cfg.RefreshSkew = 10 * time.Minute
 	}
 	if cfg.PromptMode == "" {
-		cfg.PromptMode = "custom" // 缺省 custom：网关自有提示词
+		// 缺省 passthrough：透传客户端原始 system（与 config.Default() 及上游一致；
+		// custom 由显式配置开启）。
+		cfg.PromptMode = "passthrough"
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux()}
+	h := &Handler{
+		cfg:          cfg,
+		mux:          http.NewServeMux(),
+		lastSelfHeal: make(map[string]time.Time),
+		restrict: restrictionGate{
+			until:  make(map[string]time.Time),
+			lastAt: make(map[string]time.Time),
+		},
+	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// 联网搜索（Anthropic Messages 兼容形态，见 messages.go）。路径刻意不占用
 	// /v1/messages——那是 Anthropic 模型对话的标准路径，留给未来的 chat 转发。
@@ -734,14 +874,30 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
 	clientIP := upstream.ExtractClientIP(r)
-	// 请求体无大小上限（max_body_mb 已移除，对齐上游）：完整读入，超限类问题交由
-	// 上游自然返回错误（其响应经既有错误分类链路透出，信息量更大）。#41 的截断
-	// 防御语义保留在读错误路径——移除预拦截后，截断只可能来自客户端自己断流，
-	// 读 body 出错就地 400，不把半截 JSON 喂上游 unmarshal 报 unexpected EOF 冤枉罚号。
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
-		return
+	// 请求体上限默认不设（Config.MaxPayloadBytes<=0，多图大 base64 请求不被误 413）；
+	// 仅在显式配置 >0 时启用 LimitReader 护栏并返回 413 request_too_large。
+	// 读错误就地 400（客户端断流），不把半截 JSON 喂上游 unmarshal 报 unexpected EOF 冤枉罚号。
+	var body []byte
+	var err error
+	if maxPayload := h.cfg.MaxPayloadBytes; maxPayload > 0 {
+		body, err = io.ReadAll(io.LimitReader(r.Body, maxPayload+1))
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
+			return
+		}
+		if int64(len(body)) > maxPayload {
+			// 尽量排空剩余 body 一小段，便于连接复用/干净写出 413 响应。
+			_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
+			writeOpenAIErrorType(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large",
+				fmt.Sprintf("request body exceeds maximum allowed size of %d bytes", maxPayload))
+			return
+		}
+	} else {
+		body, err = io.ReadAll(r.Body)
+		if err != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
+			return
+		}
 	}
 	var peek struct {
 		Stream bool   `json:"stream"`
@@ -806,11 +962,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// writeRestrictedCooldown 写出 11140 连坐保护的 503 响应并记录统计。只应在
+	// 尚未向客户端写出任何字节时调用（11140 发生在 200 开流前）。
+	writeRestrictedCooldown := func() {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "account_restricted_cooldown",
+			"触发上游账号风控连坐保护，已暂停换号防止整池被封，请稍后重试")
+		st.status = http.StatusServiceUnavailable
+		st.outcome = reqlog.OutcomeHTTPError
+	}
+
 	tried := map[string]bool{}
 	var lastErr error
 	// modelBlock 记录本次是否因「模型级冷却」而选不到号（下方 acct==nil 分支填充）。
 	// 默认零值 Blocked=false = 按既有的"没有可用账号"口径报错。
 	var modelBlock pool.ModelBlockStatus
+	// selfHealed 本请求是否已经触发过 11102 模型负缓存自愈（每请求最多一次，防死循环）。
+	selfHealed := false
+	// freshModelBlock 本请求是否刚写入过 11102 负缓存（11158 权限拒绝不影响 11102
+	// 自愈）：新写入的 11102 不能在同请求内立刻自愈重试（会白打上游一次）。
+	freshModelBlock := false
 
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
@@ -1046,6 +1216,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	realmSwitched := false
 	maxAttempts := h.cfg.MaxRotate
 	for i := 0; ; i++ {
+		// 11140 风控连坐退避闸：当轮实际要用的域仍在退避窗口内 → 不选号、不打上游，
+		// 直接 503 快速失败。每轮都按当轮 curRealm 检查（realm fallback 切域后自然
+		// 检查新域；cn/global 分键互不串闸）。
+		if h.restrict.active(curRealm, time.Now()) {
+			log.Printf("WARN: [server] 11140 account-restriction cooldown active: realm=%s model=%s -> fast-fail 503", curRealm, bareModel)
+			writeRestrictedCooldown()
+			return
+		}
 		if i >= maxAttempts {
 			// 本域轮转预算耗尽。若失败可归咎于本域（限额/限频/禁用，见
 			// realmFallbackEligible）且开关允许，切到另一 realm 再给一轮预算。
@@ -1104,6 +1282,35 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if acct == nil {
+			// 11102 模型负缓存自愈：本轮选号返回 nil，但本域还有健康号（账号级健康、
+			// 只是都对这个模型处于模型级冷却）→ 可能是上游已恢复/权限变化留下的陈旧
+			// 负缓存。按 (realm, model) 5m 节流触发一次该 realm 的 11102 清理；清掉
+			// 条目后原位重选（i-- 抵消 for 的 i++，不消耗轮转预算）。
+			// 本请求刚写入过 11102 负缓存（freshModelBlock）时不触发：避免清掉同请求
+			// 刚产生的 11102 后立即重试同号，白打上游一次（11158 权限拒绝不影响自愈）。
+			// 保留 tried：陈旧 11102 负缓存的账号本就不在本请求 tried 中，无需清空即可
+			// 被重新选到；同时避免重打本请求内已发生传输/5xx 失败的账号。tried 同时透传
+			// 给 pool 清理逻辑作 exclude：清掉本请求已试号的 11102 既白清又会被 tried 挡住。
+			// selfHealed 保证每请求最多一次，绝不会死循环。
+			if !selfHealed && !freshModelBlock && bareModel != "" &&
+				h.cfg.Pool.HealthyCountForRealm(curRealm) > 0 &&
+				h.cfg.Pool.ServableForModelRealm(bareModel, curRealm) == 0 {
+				if cleared, attempted := h.maybeSelfHealModelBlock(curRealm, bareModel, tried, time.Now()); attempted {
+					if cleared > 0 {
+						// 只有真正清掉条目并重选（i-- + continue）才消耗每请求一次的自愈名额：
+						// 全 6004 空扫（cleared==0）不占用名额，请求推进到下方 realmFallback 跨域
+						// 回退后，另一域的陈旧 11102 仍能在同一请求内自愈。
+						// 安全性：cleared>0 时 selfHealed 保证每请求最多一次重选（不死循环）；
+						// cleared==0 不 i--/不 continue，继续走原有 realmFallback 判断——跨域
+						// 回退受 !realmSwitched 限制每请求最多一次，同域也不会原地空转。
+						selfHealed = true
+						log.Printf("WARN: [server] 11102 model-block self-heal: model=%s realm=%s cleared=%d -> retry selection",
+							bareModel, curRealm, cleared)
+						i--
+						continue
+					}
+				}
+			}
 			// 本域选不出可用号（全冷却/全禁用/在途占满）。若开关允许且本域确有账号
 			// （total>0：域是配了号的，只是此刻都不可用；空域不算"本域耗尽"），
 			// 切到另一 realm 再试——cn 池打干时 global 池可能还有号。
@@ -1161,23 +1368,78 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		heldUID = acct.UID
 
-		// token 临近过期 → 先 refresh（失败冷却换号）
+		// 选号后按账号真实服务域再查一次 11140 连坐闸：crossRealm/粘性可能选中与
+		// curRealm 不同的域，必须按 acct.Realm() 检查目标域的闸（防 crossRealm 绕过）。
+		// 域级连坐退避非该账号过错：只释放租约，保留会话粘性绑定，不罚号——不调
+		// applyErrorPolicy、不 Disable、也不调 fail（fail 会解绑无辜粘性号）。
+		// releaseHeld 会清空 heldUID，函数出口 defer 不会二次 Release。
+		selectedRealm := acct.Realm()
+		if selectedRealm == "" {
+			selectedRealm = curRealm
+		}
+		if h.restrict.active(selectedRealm, time.Now()) {
+			log.Printf("WARN: [server] 11140 account-restriction cooldown active for selected account: realm=%s model=%s acct=%s -> release lease and 503",
+				selectedRealm, bareModel, logfmt.Label(acct.UID, acct.Nickname))
+			releaseHeld()
+			writeRestrictedCooldown()
+			return
+		}
+
+		// token 临近过期 → 先 refresh（失败冷却换号）。
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
+			now := time.Now()
+			inBackoff := h.refreshBackoffActive(now)
+			if inBackoff {
+				// 退避窗口内不再打上游 refresh 端点：
+				//   - token 尚未过期 → 跳过懒刷新，直接用现有 token 试一次聊天；
+				//   - token 已过期 → 软冷却当前号 2m 并换号（不拿过期 token 白撞上游）。
+				if accountTokenExpired(acct, now) {
+					// CooldownAuthOnly：只写账号级软冷却，不擦除已有 6004/11102 模型级冷却。
+					// 2m 严格大于池的全冷却兜底探测窗口（默认 30s），防并发请求把该号立刻捞回。
+					h.cfg.Pool.CooldownAuthOnly(acct.UID, 2*time.Minute, "token refresh backoff; access token expired")
+					fail(acct.UID)
+					if !rotateBackoff(i, r.Context()) {
+						break
+					}
+					continue
+				}
+				log.Printf("INFO: [server] lazy refresh skipped by backoff gate acct=%s: token still valid",
+					logfmt.Label(acct.UID, acct.Nickname))
+			} else if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
 					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
 				} else {
-					h.cfg.Pool.NoteError(acct.UID)
+					// 刷新端点失败不代表聊天凭证坏（常见是上游对出口 IP 的 auth 接口
+					// 限流/抖动/5xx）：绝不 NoteError/NoteFailures 喂聊天熔断。只给当前
+					// 号短软冷却，避免本请求和紧接请求立刻再选中它刷 refresh。
+					// 必须用 CooldownAuthOnly：Pool.Cooldown 会清掉该号已有 6004/11102
+					// 模型级冷却，刷新失败不该连带擦除模型状态。
+					// 冷却下限 60s 严格大于池的兜底探测窗口（默认 30s），避免全冷却
+					// 兜底把刚 refresh 失败的号立刻捞回来重刷 token。
+					dur := 2 * time.Minute
+					reason := "token refresh transient failure"
+					if ue != nil && ue.RetryAfter > 0 {
+						dur = clampDur(ue.RetryAfter, 60*time.Second, 30*time.Minute)
+						reason = "token refresh rate limited / retry-after"
+					}
+					h.cfg.Pool.CooldownAuthOnly(acct.UID, dur, reason)
+					// 429/Retry-After：打开进程级退避闸，窗口内后续请求不再打 refresh
+					// 端点（token 有效则沿用现有 token，过期则换号）。
+					if ue != nil && (ue.RetryAfter > 0 || ue.Status == http.StatusTooManyRequests || ue.Kind == upstream.ErrSoftRate) {
+						gateDur := clampDur(ue.RetryAfter, refreshBackoffMin, refreshBackoffMax)
+						h.noteRefreshBackoff(gateDur)
+						log.Printf("WARN: [server] token refresh backoff gate armed for %s acct=%s err=%v",
+							gateDur, logfmt.Label(acct.UID, acct.Nickname), err)
+					}
 				}
 				fail(acct.UID)
 				if !rotateBackoff(i, r.Context()) {
 					break // ctx 取消：终止轮转（refresh 失败换号退避）
 				}
 				continue
-			}
-			if err := acct.SaveAtomic(); err != nil {
+			} else if err := acct.SaveAtomic(); err != nil {
 				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
 				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
 			}
@@ -1335,11 +1597,42 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeHTTPError
 				return
 			}
+			// 仅本请求确实写入过 11102 负缓存时置 freshModelBlock（11158 权限拒绝不
+			// 影响 11102 自愈）。
+			if kind == upstream.ErrModelBlocked && strings.HasPrefix(upstream.ModelBlockReasonFor(string(respBody)), "11102") {
+				freshModelBlock = true
+			}
+			// 11140「request illegal」账号被上游限制：当前号照常 Disable（applyErrorPolicy），
+			// 但按账号真实服务域的 60s 滑动窗口累计不同 UID 达到阈值时触发连坐保护——
+			// 立即停轮转回 503，避免继续换号把整池账号连环送封。仅账号级 11140
+			// request illegal 计入；模型级 11140 限流（ErrSoftRate）与 14017 不在此列。
+			restricted11140 := kind == upstream.ErrAccountFault && upstream.IsAccountRestricted(string(respBody))
+			srvRealm := ""
+			healthyBefore := 0
+			if restricted11140 {
+				// 真实服务域取 acct.Realm()（crossRealm/粘性可能选中与 curRealm 不同的域），
+				// 绝不把别域的 11140 记到 curRealm 账上。阈值按 Disable 之前的健康数算，
+				// 避免越禁分母越小、阈值越算越低。
+				srvRealm = acct.Realm()
+				if srvRealm == "" {
+					srvRealm = curRealm
+				}
+				healthyBefore = h.cfg.Pool.HealthyCountForRealm(srvRealm)
+			}
 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 			// 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 			fail(acct.UID)
+			if restricted11140 {
+				triggered, backoff := h.restrict.noteAndCheck(srvRealm, acct.UID, time.Now(), healthyBefore)
+				if triggered {
+					log.Printf("WARN: [server] 11140 account-restriction cascade guard triggered: realm=%s model=%s uid=%s healthy_before=%d backoff=%s -> stop rotation, 503 account_restricted_cooldown",
+						srvRealm, bareModel, logfmt.UID8(acct.UID), healthyBefore, backoff)
+					writeRestrictedCooldown()
+					return
+				}
+			}
 			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义）：
 			// 该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，IP 被拦而非账号）
 			// 则立即终止轮转——继续换号只会把请求放大 MaxRotate 倍打同一出口 IP，
@@ -1391,6 +1684,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 在流开始前就做了，于是一个正在限流的号被当成健康号，粘性还会把
 				// 整个会话钉在它身上，后续每轮都失败。
 				kind := upstream.FrameKind(errFrame)
+				// errFrame 是上游 error 帧的完整 JSON 原文（含 error.code / error.message，
+				// 见 sse.go WithErrorFrameObserver）——作为 body 传给 applyErrorPolicy，
+				// IsAccountRestricted（11140 code+文案）与 ModelBlockReasonFor（11102）才能
+				// 读到真实业务 code；不能截成 message 文本，否则只会软罚无法禁用。
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
@@ -1414,6 +1711,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
 				// bindSticky 内查域：跨域回退的号不绑（防下一轮 cn: 请求「命中→域不符解绑」抖动）。
 				bindSticky(acct)
+				// 流式首字节延迟（运行态 EWMA，供选号偏好更快的账号）：只有真成功
+				// 完成（已读完整流、无 error 帧、非客户端断连、非空流）且观测到首帧
+				// 时才喂给池；非流式路径无 TTFB 观测不调用。
+				// 以本次上游尝试起点 attemptStarted 计 TTFB（而非整请求入口 st.start）：
+				// 前一个号失败换号/退避的耗时不该算到当前号头上冤枉慢号；端到端 TTFB
+				// 日志口径（stats.TTFB() / st.ttfb）保持不变。
+				if ff := stats.FirstFrameAt(); !ff.IsZero() && ff.After(attemptStarted) {
+					h.cfg.Pool.NoteLatency(acct.UID, ff.Sub(attemptStarted).Milliseconds())
+				}
 			}
 			credit, hasCredit := stats.Credit()
 			if hit, miss, ok := stats.CacheTokens(); ok {
@@ -1692,6 +1998,85 @@ func isUpstreamTimeout(err error, clientGone bool) bool {
 	return !clientGone && errors.Is(err, context.Canceled)
 }
 
+// refreshBackoffActive 报告懒刷新进程级退避闸是否仍在窗口内。
+func (h *Handler) refreshBackoffActive(now time.Time) bool {
+	return now.UnixNano() < h.refreshBackoffUntil.Load()
+}
+
+// noteRefreshBackoff 把懒刷新退避闸推到 now+d（只延长不缩短，并发安全）。
+func (h *Handler) noteRefreshBackoff(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	until := time.Now().Add(d).UnixNano()
+	for {
+		cur := h.refreshBackoffUntil.Load()
+		if until <= cur {
+			return
+		}
+		if h.refreshBackoffUntil.CompareAndSwap(cur, until) {
+			return
+		}
+	}
+}
+
+// accountTokenExpired 报告账号 access token 是否已过期/30s 内到期（锁内读
+// ExpiresAt，不拷贝含锁的 auth.Auth）。ExpiresAt<=0 视为无有效期限 = 已过期。
+func accountTokenExpired(a *auth.Auth, now time.Time) bool {
+	a.Lock()
+	exp := a.ExpiresAt
+	a.Unlock()
+	return exp <= 0 || now.Unix() >= exp-30
+}
+
+// clampDur 把 d 钳到 [lo, hi]。
+func clampDur(d, lo, hi time.Duration) time.Duration {
+	if d < lo {
+		return lo
+	}
+	if d > hi {
+		return hi
+	}
+	return d
+}
+
+// maybeSelfHealModelBlock 对 (realm, model) 触发带 5m 节流的 11102 指定 realm 负缓存自愈。
+// 返回 (cleared, attempted)：attempted 表示本次真正调用了 SelfHealModelBlocks 且未被节流。
+// exclude 是本请求已尝试账号集合（tried）：池层跳过这些账号的 11102 清理——它们已被
+// tried 挡住、本请求不会重选，清掉既消耗 5m 节流又白清其它并发会话需要的负缓存；
+// 未被排除的账号清掉 11102 后才能被本请求原位重选到。
+// 仅在 cleared>0 时记录 5m 节流时间戳：全 6004 场景 cleared=0 不锁死节流，避免池里
+// 随后出现的真 11102 被空扫白白挡住；真正清掉 11102 后才进入防风暴冷却。
+// 节流键含 realm（防 cn/global 共用同名模型互串）；池层清理也只作用于该 realm 的 11102。
+// 锁顺序：先 selfHealMu 检查节流并立刻释放（不持 selfHealMu 调 SelfHealModelBlocks），
+// 避免与 Pool.mu 形成嵌套锁；仅在 cleared>0 时重新拿 selfHealMu 写时间戳。
+func (h *Handler) maybeSelfHealModelBlock(realm, model string, exclude map[string]bool, now time.Time) (int, bool) {
+	if model == "" || h.cfg.Pool == nil {
+		return 0, false
+	}
+	key := realm + "\x00" + model
+	h.selfHealMu.Lock()
+	if h.lastSelfHeal == nil {
+		h.lastSelfHeal = map[string]time.Time{}
+	}
+	if last, ok := h.lastSelfHeal[key]; ok && now.Sub(last) < selfHealThrottle {
+		h.selfHealMu.Unlock()
+		return 0, false
+	}
+	h.selfHealMu.Unlock()
+	cleared := h.cfg.Pool.SelfHealModelBlocks(model, realm, exclude)
+	if cleared <= 0 {
+		return 0, true
+	}
+	h.selfHealMu.Lock()
+	if h.lastSelfHeal == nil {
+		h.lastSelfHeal = map[string]time.Time{}
+	}
+	h.lastSelfHeal[key] = now
+	h.selfHealMu.Unlock()
+	return cleared, true
+}
+
 // applyErrorPolicy 按错误分类对账号施加冷却/禁用/熔断策略（最终版状态机）。
 // kind 是唯一权威分类（来自 upstream.Classify / ChatStreamContext 的 *Error 信封），
 // 此处不再按原始 status 二次判断。仅在 chatCompletions 轮转循环内调用：内容拦截
@@ -1860,10 +2245,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
+	writeOpenAIErrorType(w, status, "api_error", code, msg)
+}
+
+// writeOpenAIErrorType 同 writeOpenAIError，但可指定 error.type（如请求体过大
+// 用 invalid_request_error，其余沿用 api_error）。
+func writeOpenAIErrorType(w http.ResponseWriter, status int, typ, code, msg string) {
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"message": msg,
-			"type":    "api_error",
+			"type":    typ,
 			"code":    code,
 		},
 	})

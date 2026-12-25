@@ -84,6 +84,11 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs)
 		}
+		// tools[].function.description 与 messages 同源含 CLI 模板句，上游审核扫
+		// 整个请求体；只洗 description，name/parameters 原样不动。
+		if tools, ok := obj["tools"]; ok {
+			sanitizeTools(tools)
+		}
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {

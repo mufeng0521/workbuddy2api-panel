@@ -560,10 +560,12 @@ func TestHealthyForModelPriorityViaPick(t *testing.T) {
 	p.SetCredits("cooled", 100, 0)
 	p.SetCredits("exempt", 50, 0)
 	p.SetRandomSource(func(n int64) int64 { return 0 }) // r=0 → 最高分 cooled
-	// 放宽探测窗口：本用例测「全账号冷却 vs 模型豁免」优先级（兜底须能选到 1h 冷却的
-	// cooled），不测 30s 默认窗口的节流语义（后者由 TestFallbackProbeWindowFiltersFarCooldown 覆盖）。
-	p.SetFallbackProbeWindow(3 * time.Hour)
-	p.Cooldown("cooled", CoolSoft, time.Hour, "429") // 全账号级冷却，无模型级记录
+	// 探测窗口沿用默认 30s：cooled 的 20s 账号级冷却在窗口内可被兜底；exempt 的
+	// 5m 模型级冷却超出窗口（模型级冷却现已并入兜底截止，见 pickEarliestExpiryLocked），
+	// 不会被误捞。本用例测「全账号冷却 vs 模型豁免」优先级，不测窗口节流语义
+	//（后者由 TestFallbackProbeWindowFiltersFarCooldown 覆盖）。
+	p.SetFallbackProbeWindow(30 * time.Second)
+	p.Cooldown("cooled", CoolSoft, 20*time.Second, "429") // 全账号级冷却，无模型级记录
 	p.CooldownSoftForModel("exempt", time.Minute, time.Now().Add(5*time.Minute), "glm-5.3", "6004")
 
 	// 请求 other：cooled 被全账号冷却拦截（即使无模型独立冷却），exempt 模型豁免
@@ -572,10 +574,9 @@ func TestHealthyForModelPriorityViaPick(t *testing.T) {
 		t.Fatalf("other 模型请求应豁免 exempt（全账号冷却的 cooled 仍拦截），got %+v", got)
 	}
 	// 请求 glm-5.3：cooled 全账号冷却拦截；exempt 自身 6004 拦截 → 无健康候选 →
-	// 全冷却兜底只认账号级冷却（exempt 无 until/breakerUntil,expiry 零值被排除），
-	// 选 cooled（软冷却参与兜底）。
+	// 兜底跳过仍在模型冷却且超出探测窗口的 exempt，选窗口内账号级冷却的 cooled。
 	if got := p.PickExcludingForModel(nil, "glm-5.3"); got == nil || got.UID != "cooled" {
-		t.Fatalf("glm-5.3 请求：exempt 被自身 6004 拦截，兜底应选全账号冷却的 cooled，got %+v", got)
+		t.Fatalf("glm-5.3 请求：exempt 模型冷却超出探测窗口，兜底应选全账号冷却的 cooled，got %+v", got)
 	}
 }
 
@@ -626,5 +627,426 @@ func TestModelCooldownsPersistCompatOldState(t *testing.T) {
 	}
 	if until.IsZero() {
 		t.Error("旧文件 until 应照常加载（账号级冷却兼容）")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 全冷却兜底纳入模型级冷却（pickEarliestExpiryLocked）
+// ---------------------------------------------------------------------------
+
+// TestFallbackModelCooldownOutsideProbeWindow 全池账号仅处于该模型的模型级冷却
+// （账号级 until 为零），且剩余冷却全部超出默认 30s 探测窗口 → 不再被全冷却
+// 兜底误选中；换一个未冷却模型时账号仍可选（模型豁免不受影响）。
+func TestFallbackModelCooldownOutsideProbeWindow(t *testing.T) {
+	withNoPickGap(t)
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.Add(&auth.Auth{UID: "u2"})
+	// u1：6004 模型级冷却 10m；u2：11102 负缓存默认 5m。均无账号级 until。
+	p.CooldownSoftForModel("u1", time.Minute, time.Now().Add(10*time.Minute), "glm-5.3", "6004 model rate limit")
+	p.BlockModelBackoff("u2", "glm-5.3", "11102 model [glm-5.3] service info not found")
+
+	if got := p.PickExcludingForModel(nil, "glm-5.3"); got != nil {
+		t.Fatalf("全池仅模型级冷却且都超出 30s 探测窗口，兜底应返回 nil，got %+v", got)
+	}
+	if got := p.PickExcludingForModel(nil, "other-model"); got == nil {
+		t.Fatal("模型级冷却只锁 glm-5.3，换未冷却模型应正常选中")
+	}
+}
+
+// TestFallbackModelCooldownWithinProbeWindow 模型级冷却进入探测窗口（默认 30s 内）
+// 时仍允许被兜底探测：选模型冷却最早到期的账号，而非永远返回 nil。
+func TestFallbackModelCooldownWithinProbeWindow(t *testing.T) {
+	withNoPickGap(t)
+	p := New("")
+	p.Add(&auth.Auth{UID: "far6004"})
+	p.Add(&auth.Auth{UID: "far11102"})
+	p.Add(&auth.Auth{UID: "soon"})
+	p.CooldownSoftForModel("far6004", time.Minute, time.Now().Add(10*time.Minute), "glm-5.3", "6004 model rate limit")
+	p.BlockModelBackoff("far11102", "glm-5.3", "11102 model [glm-5.3] service info not found")
+	p.CooldownSoftForModel("soon", time.Minute, time.Now().Add(20*time.Second), "glm-5.3", "6004 model rate limit")
+
+	got := p.PickExcludingForModel(nil, "glm-5.3")
+	if got == nil || got.UID != "soon" {
+		t.Fatalf("模型冷却 20s 在 30s 探测窗口内，应兜底选中 soon，got %+v", got)
+	}
+}
+
+// TestFallbackModelCooldownDominatesLaterExpiry 账号级冷却只剩 10s（窗口内），但
+// 请求模型自身冷却还剩 10m（窗口外）→ 合并截止取更晚者，兜底跳过该号。
+func TestFallbackModelCooldownDominatesLaterExpiry(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.mu.Lock()
+	e := p.byUID["u1"]
+	e.until = time.Now().Add(10 * time.Second)
+	e.coolKind = CoolSoft
+	e.modelCooldowns = map[string]modelCooldown{
+		"glm-5.3": {Until: time.Now().Add(10 * time.Minute), Reason: "6004 model rate limit"},
+	}
+	p.mu.Unlock()
+
+	if got := p.PickExcludingForModel(nil, "glm-5.3"); got != nil {
+		t.Fatalf("账号级 10s 但模型 10m 仍未到期，不应兜底探测该模型，got %+v", got)
+	}
+	// 同账号换未冷却模型：账号级 10s 在窗口内，仍可按账号级冷却兜底。
+	if got := p.PickExcludingForModel(nil, "other-model"); got == nil || got.UID != "u1" {
+		t.Fatalf("换未冷却模型应只看账号级 10s 冷却（窗口内），got %+v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 11102 负缓存新默认 TTL（5m 起、封顶 30m）与 Hits 持久化
+// ---------------------------------------------------------------------------
+
+// TestBlockModelBackoffDefaultTTL 11102 退避序列：5m → 10m → 20m → 30m 封顶，
+// Hits 逐次累加（对 6h/24h 旧口径的预期行为变更）。
+func TestBlockModelBackoffDefaultTTL(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	want := []time.Duration{
+		5 * time.Minute,  // hits=1: shift=0 → 5m
+		10 * time.Minute, // hits=2: shift=1 → 10m
+		20 * time.Minute, // hits=3: shift=2 → 20m
+		30 * time.Minute, // hits=4: shift=3 → 40m，封顶 30m
+		30 * time.Minute, // hits=5: shift=4 → 80m，封顶 30m
+	}
+	for i, w := range want {
+		before := time.Now()
+		p.BlockModelBackoff("u1", "glm-5.3", "11102 model not found")
+		p.mu.RLock()
+		mc, ok := p.byUID["u1"].modelCooldowns["glm-5.3"]
+		p.mu.RUnlock()
+		if !ok {
+			t.Fatalf("第 %d 次命中后缺少 modelCooldowns 条目", i+1)
+		}
+		if mc.Hits != i+1 {
+			t.Errorf("第 %d 次命中 Hits=%d want %d", i+1, mc.Hits, i+1)
+		}
+		ttl := mc.Until.Sub(before)
+		if ttl < w || ttl > w+time.Second {
+			t.Errorf("第 %d 次命中 TTL=%v want ≈%v", i+1, ttl, w)
+		}
+	}
+}
+
+// TestModelCooldownHitsPersist 11102 的 Hits 跨 state.json 往返保留：重启后
+// 继续沿原有退避进度（hits=3 → 下次 hits=4 封顶 30m），不退化为 5m 基数。
+func TestModelCooldownHitsPersist(t *testing.T) {
+	dir := t.TempDir()
+	fp := dir + "/state.json"
+	p := New(fp)
+	p.Add(&auth.Auth{UID: "u1"})
+	for i := 0; i < 3; i++ {
+		p.BlockModelBackoff("u1", "glm-5.3", "11102 model not found")
+	}
+	p.Flush()
+	raw, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"hits": 3`) {
+		t.Errorf("state.json 应持久化 hits=3: %s", raw)
+	}
+
+	p2 := New(fp)
+	p2.Add(&auth.Auth{UID: "u1"})
+	p2.mu.RLock()
+	mc, ok := p2.byUID["u1"].modelCooldowns["glm-5.3"]
+	p2.mu.RUnlock()
+	if !ok || mc.Hits != 3 {
+		t.Fatalf("重载后 modelCooldowns[glm-5.3]=%+v ok=%v，want Hits=3", mc, ok)
+	}
+	before := time.Now()
+	p2.BlockModelBackoff("u1", "glm-5.3", "11102 model not found")
+	p2.mu.RLock()
+	mc = p2.byUID["u1"].modelCooldowns["glm-5.3"]
+	p2.mu.RUnlock()
+	if mc.Hits != 4 {
+		t.Errorf("重启后首次命中 Hits=%d want 4（续接旧进度）", mc.Hits)
+	}
+	if ttl := mc.Until.Sub(before); ttl < 30*time.Minute || ttl > 30*time.Minute+time.Second {
+		t.Errorf("重启后 hits=4 的 TTL=%v want 30m 封顶", ttl)
+	}
+}
+
+// TestModelCooldownHitsCompatOldState 旧 state.json 无 hits 字段：反序列化为 0，
+// 恢复后首次命中 hits++ 从 1 开始（5m 基数），向后兼容不报错。
+func TestModelCooldownHitsCompatOldState(t *testing.T) {
+	dir := t.TempDir()
+	fp := dir + "/state.json"
+	until := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339Nano)
+	old := `{"accounts":{"u1":{"model_cooldowns":{"glm-5.3":{"until":"` + until + `","reason":"11102 model not found"}}}}}`
+	if err := os.WriteFile(fp, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := New(fp)
+	p.Add(&auth.Auth{UID: "u1"})
+	p.mu.RLock()
+	mc, ok := p.byUID["u1"].modelCooldowns["glm-5.3"]
+	p.mu.RUnlock()
+	if !ok || mc.Hits != 0 {
+		t.Fatalf("旧文件恢复后 Hits=%d ok=%v，want 0", mc.Hits, ok)
+	}
+	before := time.Now()
+	p.BlockModelBackoff("u1", "glm-5.3", "11102 model not found")
+	p.mu.RLock()
+	mc = p.byUID["u1"].modelCooldowns["glm-5.3"]
+	p.mu.RUnlock()
+	if mc.Hits != 1 {
+		t.Errorf("旧文件兼容：首次命中 Hits=%d want 1", mc.Hits)
+	}
+	if ttl := mc.Until.Sub(before); ttl < 5*time.Minute || ttl > 5*time.Minute+time.Second {
+		t.Errorf("旧文件兼容：首次命中 TTL=%v want 5m", ttl)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// CooldownAuthOnly / SelfHealModelBlocks
+// ---------------------------------------------------------------------------
+
+// TestCooldownAuthOnlyKeepsModelCooldowns refresh/保活专用软冷却只写账号级 until，
+// 绝不擦除已有的 6004 模型级冷却与 11102 负缓存（与 Pool.Cooldown 的清豁免口径区分）。
+func TestCooldownAuthOnlyKeepsModelCooldowns(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.CooldownSoftForModel("u1", time.Minute, time.Now().Add(2*time.Hour), "model-x", "6004 model rate limit")
+	p.BlockModelBackoff("u1", "model-y", "11102 model not found")
+
+	p.mu.RLock()
+	beforeX, okX := p.byUID["u1"].modelCooldowns["model-x"]
+	beforeY, okY := p.byUID["u1"].modelCooldowns["model-y"]
+	p.mu.RUnlock()
+	if !okX || !okY {
+		t.Fatalf("precondition: model cooldowns missing x=%v y=%v", okX, okY)
+	}
+
+	p.dirty.Store(false)
+	before := time.Now()
+	p.CooldownAuthOnly("u1", 10*time.Minute, "12153 session dead")
+	p.mu.RLock()
+	e := p.byUID["u1"]
+	until, kind, reason := e.until, e.coolKind, e.reason
+	afterX, stillX := e.modelCooldowns["model-x"]
+	afterY, stillY := e.modelCooldowns["model-y"]
+	p.mu.RUnlock()
+
+	if d := until.Sub(before); d < 10*time.Minute || d > 10*time.Minute+time.Second {
+		t.Errorf("CooldownAuthOnly until 剩余=%v want ≈10m", d)
+	}
+	if kind != CoolSoft {
+		t.Errorf("coolKind=%v want CoolSoft", kind)
+	}
+	if reason != "12153 session dead" {
+		t.Errorf("reason=%q want 12153 session dead", reason)
+	}
+	if !stillX || !afterX.Until.Equal(beforeX.Until) {
+		t.Errorf("model-x 6004 冷却应原封不动: still=%v before=%v after=%v", stillX, beforeX.Until, afterX.Until)
+	}
+	if !stillY || !afterY.Until.Equal(beforeY.Until) || afterY.Hits != beforeY.Hits {
+		t.Errorf("model-y 11102 负缓存应原封不动: still=%v before=%+v after=%+v", stillY, beforeY, afterY)
+	}
+	if !p.dirty.Load() {
+		t.Error("CooldownAuthOnly 应置 dirty")
+	}
+}
+
+// TestCooldownAuthOnlyDoesNotOverwriteLongerOrHard 保护语义：
+//   - 有效 CoolHard 不被 refresh 失败冷却覆盖/降级（保留原 until/kind/reason，不动 dirty）；
+//   - 既有更长的有效 CoolSoft 不被缩短；新冷却更长时正常延长并覆盖 reason。
+func TestCooldownAuthOnlyDoesNotOverwriteLongerOrHard(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "hard"})
+	p.Add(&auth.Auth{UID: "soft"})
+	hardUntil := time.Now().Add(20 * time.Hour)
+	softUntil := time.Now().Add(40 * time.Minute)
+	p.mu.Lock()
+	p.byUID["hard"].until = hardUntil
+	p.byUID["hard"].coolKind = CoolHard
+	p.byUID["hard"].reason = "余额不足"
+	p.byUID["soft"].until = softUntil
+	p.byUID["soft"].coolKind = CoolSoft
+	p.byUID["soft"].reason = "429 rate limit"
+	p.mu.Unlock()
+	p.dirty.Store(false)
+
+	// 1) 有效 CoolHard：2m refresh 冷却不得覆盖。
+	p.CooldownAuthOnly("hard", 2*time.Minute, "refresh fail")
+	p.mu.RLock()
+	hard := p.byUID["hard"]
+	gotHardUntil, gotHardKind, gotHardReason := hard.until, hard.coolKind, hard.reason
+	p.mu.RUnlock()
+	if !gotHardUntil.Equal(hardUntil) || gotHardKind != CoolHard || gotHardReason != "余额不足" {
+		t.Errorf("有效 CoolHard 不应被覆盖: until=%v want %v kind=%v want %v reason=%q",
+			gotHardUntil, hardUntil, gotHardKind, CoolHard, gotHardReason)
+	}
+	if p.dirty.Load() {
+		t.Error("保留有效 CoolHard 时不应置 dirty")
+	}
+
+	// 2) 剩余 40m 的有效 CoolSoft：2m refresh 冷却不得缩短。
+	p.CooldownAuthOnly("soft", 2*time.Minute, "refresh fail")
+	p.mu.RLock()
+	soft := p.byUID["soft"]
+	gotSoftUntil, gotSoftKind, gotSoftReason := soft.until, soft.coolKind, soft.reason
+	p.mu.RUnlock()
+	if !gotSoftUntil.Equal(softUntil) {
+		t.Errorf("既有 40m 冷却不应被缩短: until=%v want %v", gotSoftUntil, softUntil)
+	}
+	if gotSoftKind != CoolSoft || gotSoftReason != "429 rate limit" {
+		t.Errorf("既有冷却 kind/reason 不应被改写: kind=%v reason=%q", gotSoftKind, gotSoftReason)
+	}
+	if p.dirty.Load() {
+		t.Error("保留既有更长冷却时不应置 dirty")
+	}
+
+	// 3) 新冷却更长（50m > 40m）：正常延长并更新 reason/dirty。
+	before := time.Now()
+	p.CooldownAuthOnly("soft", 50*time.Minute, "refresh fail 50m")
+	p.mu.RLock()
+	soft = p.byUID["soft"]
+	gotSoftUntil, gotSoftKind, gotSoftReason = soft.until, soft.coolKind, soft.reason
+	p.mu.RUnlock()
+	if d := gotSoftUntil.Sub(before); d < 50*time.Minute || d > 50*time.Minute+time.Second {
+		t.Errorf("更长的 refresh 冷却应正常延长: 剩余=%v want ≈50m", d)
+	}
+	if gotSoftKind != CoolSoft || gotSoftReason != "refresh fail 50m" {
+		t.Errorf("延长后 kind/reason 应更新: kind=%v reason=%q", gotSoftKind, gotSoftReason)
+	}
+	if !p.dirty.Load() {
+		t.Error("更新更长冷却后应置 dirty")
+	}
+}
+
+// TestSelfHealModelBlocksOnly11102 自愈清理只删指定域账号的 11102 负缓存：
+// 11158（账号类型无权限）、6004 限流、AuditOnly 展示项、disabled/paused 账号、
+// 其他模型的条目、另一域的账号都不动；返回清理条数准确，有清理时置 dirty。
+func TestSelfHealModelBlocksOnly11102(t *testing.T) {
+	auth.SetGlobalEnabled(true)
+	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
+	p := New("")
+	for _, uid := range []string{"cn11102", "cn11158", "cnother", "cn6004", "cnaudit", "cndisabled", "cnpaused"} {
+		p.Add(&auth.Auth{UID: uid, Domain: "www.codebuddy.cn"})
+	}
+	p.Add(&auth.Auth{UID: "g11102", Domain: "www.workbuddy.ai"})
+
+	p.BlockModelBackoff("cn11102", "glm-5.3", "11102 model not found")
+	p.BlockModelBackoff("cn11158", "glm-5.3", "11158 model not allowed for account type")
+	p.BlockModelBackoff("cnother", "other-model", "11102 model not found")
+	p.BlockModelBackoff("g11102", "glm-5.3", "11102 model not found")
+	p.CooldownSoftForModel("cn6004", time.Minute, time.Now().Add(time.Hour), "glm-5.3", "6004 model rate limit")
+	p.mu.Lock()
+	p.byUID["cnaudit"].modelCooldowns = map[string]modelCooldown{
+		"glm-5.3": {Until: time.Now().Add(time.Hour), Reason: "11102 audit-only", AuditOnly: true},
+	}
+	p.mu.Unlock()
+	p.Disable("cndisabled", "dead")
+	p.Pause("cnpaused")
+	p.BlockModelBackoff("cndisabled", "glm-5.3", "11102 model not found")
+	p.BlockModelBackoff("cnpaused", "glm-5.3", "11102 model not found")
+	p.dirty.Store(false)
+
+	// realm=cn 自愈：只清 cn11102，global 同名模型 11102 不受影响。
+	got := p.SelfHealModelBlocks("glm-5.3", "cn", nil)
+	if got != 1 {
+		t.Fatalf("SelfHealModelBlocks(glm-5.3, cn)=%d want 1", got)
+	}
+	if !p.dirty.Load() {
+		t.Error("清理了条目后 dirty 应为 true")
+	}
+	if again := p.SelfHealModelBlocks("glm-5.3", "cn", nil); again != 0 {
+		t.Errorf("二次调用应返回 0，got %d", again)
+	}
+
+	p.mu.RLock()
+	_, hasCN11102 := p.byUID["cn11102"].modelCooldowns["glm-5.3"]
+	_, hasCN11158 := p.byUID["cn11158"].modelCooldowns["glm-5.3"]
+	_, hasOther := p.byUID["cnother"].modelCooldowns["other-model"]
+	_, has6004 := p.byUID["cn6004"].modelCooldowns["glm-5.3"]
+	audit := p.byUID["cnaudit"].modelCooldowns["glm-5.3"]
+	_, hasDisabled := p.byUID["cndisabled"].modelCooldowns["glm-5.3"]
+	_, hasPaused := p.byUID["cnpaused"].modelCooldowns["glm-5.3"]
+	_, hasGlobal11102 := p.byUID["g11102"].modelCooldowns["glm-5.3"]
+	p.mu.RUnlock()
+	if hasCN11102 {
+		t.Error("cn11102 负缓存应已清除")
+	}
+	if !hasCN11158 {
+		t.Error("11158 账号类型无权限不应被自愈清除")
+	}
+	if !hasOther {
+		t.Error("其他模型的 11102 条目不应被清理")
+	}
+	if !has6004 {
+		t.Error("6004 限流冷却不应被自愈清理")
+	}
+	if !audit.AuditOnly {
+		t.Error("AuditOnly 展示项不应被自愈清理")
+	}
+	if !hasDisabled || !hasPaused {
+		t.Errorf("disabled/paused 账号不参与自愈清理: disabled=%v paused=%v", hasDisabled, hasPaused)
+	}
+	if !hasGlobal11102 {
+		t.Error("realm=cn 自愈不得清理 global 账号的同名模型 11102 负缓存")
+	}
+
+	// realm=global 自愈只清 global 的 11102；cn 侧的 11158/6004 等保持不动。
+	p.dirty.Store(false)
+	if got := p.SelfHealModelBlocks("glm-5.3", "global", nil); got != 1 {
+		t.Fatalf("SelfHealModelBlocks(glm-5.3, global)=%d want 1", got)
+	}
+	p.mu.RLock()
+	_, hasGlobal11102 = p.byUID["g11102"].modelCooldowns["glm-5.3"]
+	_, hasCN11158 = p.byUID["cn11158"].modelCooldowns["glm-5.3"]
+	p.mu.RUnlock()
+	if hasGlobal11102 {
+		t.Error("realm=global 自愈应清除 g11102 的 11102 负缓存")
+	}
+	if !hasCN11158 {
+		t.Error("realm=global 自愈不得清理 cn 账号的 11158 条目")
+	}
+
+	// realm=="" 表示全池：重新种入 cn/global 的 11102 后一次清完。
+	p.BlockModelBackoff("cn11102", "glm-5.3", "11102 model not found")
+	p.BlockModelBackoff("g11102", "glm-5.3", "11102 model not found")
+	if got := p.SelfHealModelBlocks("glm-5.3", "", nil); got != 2 {
+		t.Fatalf("SelfHealModelBlocks(glm-5.3, \"\")=%d want 2", got)
+	}
+	if n := p.SelfHealModelBlocks("", "cn", nil); n != 0 {
+		t.Errorf("空模型名应返回 0，got %d", n)
+	}
+}
+
+// TestSelfHealModelBlocksRespectsExclude exclude（请求级已尝试集合）中的账号
+// 不被清理：避免清掉本请求重选不到（tried）的号，白耗自愈节流且破坏其它并发
+// 会话的 11102 负缓存；只有不在 exclude 内的账号被清，返回条数只计后者。
+func TestSelfHealModelBlocksRespectsExclude(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "uA"})
+	p.Add(&auth.Auth{UID: "uB"})
+	p.BlockModelBackoff("uA", "glm-5.3", "11102 model not found")
+	p.BlockModelBackoff("uB", "glm-5.3", "11102 model not found")
+
+	p.mu.RLock()
+	beforeA, hasBeforeA := p.byUID["uA"].modelCooldowns["glm-5.3"]
+	p.mu.RUnlock()
+	if !hasBeforeA {
+		t.Fatal("precondition: uA 的 glm-5.3 11102 负缓存缺失")
+	}
+
+	got := p.SelfHealModelBlocks("glm-5.3", "", map[string]bool{"uA": true})
+	if got != 1 {
+		t.Fatalf("SelfHealModelBlocks(glm-5.3, \"\", exclude={uA})=%d want 1", got)
+	}
+
+	p.mu.RLock()
+	afterA, hasA := p.byUID["uA"].modelCooldowns["glm-5.3"]
+	_, hasB := p.byUID["uB"].modelCooldowns["glm-5.3"]
+	p.mu.RUnlock()
+	if !hasA || !afterA.Until.Equal(beforeA.Until) || afterA.Hits != beforeA.Hits || afterA.Reason != beforeA.Reason {
+		t.Errorf("exclude 内的 uA 11102 不应被清: has=%v before=%+v after=%+v", hasA, beforeA, afterA)
+	}
+	if hasB {
+		t.Error("不在 exclude 内的 uB 11102 应被清除")
 	}
 }

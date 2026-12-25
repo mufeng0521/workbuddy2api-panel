@@ -72,6 +72,9 @@ type Pool struct {
 	// 仅由选号调用方（server handler）读取：开启后，未带 realm 前缀的请求在首选域
 	// 选不到可用号时改用另一域再选一次；显式 cn:/global: 前缀不受影响。
 	crossDomainFallback bool
+	// latencyAware 延迟感知选号开关（默认 false = 关闭，所有权重与旧行为完全一致）。
+	// 开启后按候选集 TTFB EWMA 中位数对慢号做乘性降权（见 latency.go）。
+	latencyAware bool
 	// maxInFlight 单账号最大在途请求数；0 = 不限（租约关闭）。
 	maxInFlight int
 	// maxInFlightGlobal global 域单账号在途上限分档（WAF 403 修复 P1-1：global 域
@@ -406,7 +409,10 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 		}
 	}
 	if changed {
-		p.saveLocked()
+		p.dirty.Store(true)
+		if err := p.saveLocked(); err != nil {
+			p.dirty.Store(true)
+		}
 	}
 }
 
@@ -422,7 +428,9 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 	}
 	delete(p.byUID, uid)
 	p.dirty.Store(true)
-	p.saveLocked()
+	if err := p.saveLocked(); err != nil {
+		p.dirty.Store(true)
+	}
 	return e.a
 }
 

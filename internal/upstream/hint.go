@@ -10,6 +10,7 @@
 package upstream
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -108,21 +109,112 @@ func FrameHintFunc(ctxFn func() HintContext) func(string) string {
 }
 
 // FrameKind 从 SSE error 帧 payload 判定 ErrKind：6004 模型级限流的流式形态
-// （IsModelRateLimit 对帧 JSON 直接命中）优先；其余取帧内 error.message 走
-// Classify（请求级 400 口径）。判不出 → ErrNone（无 hint）。
+// （IsModelRateLimit 对帧 JSON 直接命中）优先；其余提取帧内业务 code 与消息
+// （兼容 {"error":{"code":11140,"message":"..."}} 对象、{"error":"..."} 字符串、
+// 顶层 code/msg 形态，消息字段顺序 message → msg → displayMsg），组装标准错误
+// 信封后走 Classify（请求级 400 口径）——code 原样以 RawMessage 嵌入（数字/字符串
+// 形态不丢），保证 11140/11128/11102/12153 等 code + 文案双条件判定生效。
+// 判不出 → ErrNone（无 hint）。
 func FrameKind(payload string) ErrKind {
 	if IsModelRateLimit(payload) {
 		return ErrSoftRate
 	}
-	var f struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
+	var frame struct {
+		Error      json.RawMessage `json:"error"`
+		Code       json.RawMessage `json:"code"`
+		Message    string          `json:"message"`
+		Msg        string          `json:"msg"`
+		DisplayMsg string          `json:"displayMsg"`
 	}
-	if json.Unmarshal([]byte(payload), &f) != nil || f.Error.Message == "" {
+	if json.Unmarshal([]byte(payload), &frame) != nil {
 		return ErrNone
 	}
-	return Classify(http.StatusBadRequest, f.Error.Message)
+	codeRaw := frame.Code
+	msg := firstNonEmptyString(frame.Message, frame.Msg, frame.DisplayMsg)
+	errRaw := bytes.TrimSpace(frame.Error)
+	if len(errRaw) > 0 && errRaw[0] == '{' {
+		var inner struct {
+			Code       json.RawMessage `json:"code"`
+			Message    string          `json:"message"`
+			Msg        string          `json:"msg"`
+			DisplayMsg string          `json:"displayMsg"`
+		}
+		if json.Unmarshal(errRaw, &inner) == nil {
+			// 内层 error 对象显式带了 code 字段：无条件覆盖外层顶层 code，
+			// 哪怕归一化为 nil（如 code:0）也不回落——否则
+			// {"code":11140,"error":{"code":0,"message":"request illegal"}}
+			// 会沿用外层 11140 拼出信封误判封号。内层未写 code 字段才保留顶层值。
+			if len(bytes.TrimSpace(inner.Code)) > 0 {
+				codeRaw, _ = normalizeFrameCode(inner.Code)
+			}
+			if v := firstNonEmptyString(inner.Message, inner.Msg, inner.DisplayMsg); v != "" {
+				msg = v
+			}
+		}
+	} else if len(errRaw) > 0 && errRaw[0] == '"' {
+		var s string
+		if json.Unmarshal(errRaw, &s) == nil && strings.TrimSpace(s) != "" {
+			msg = s
+		}
+	}
+	rawCode, _ := normalizeFrameCode(codeRaw)
+	if rawCode == nil && strings.TrimSpace(msg) == "" {
+		return ErrNone
+	}
+	env := make(map[string]any, 2)
+	if rawCode != nil {
+		env["code"] = rawCode
+	}
+	if msg != "" {
+		env["msg"] = msg
+	}
+	envJSON, err := json.Marshal(env)
+	if err != nil {
+		return ErrNone
+	}
+	return Classify(http.StatusBadRequest, string(envJSON))
+}
+
+// firstNonEmptyString 返回首个非空字符串（帧消息字段优先级 message → msg → displayMsg）。
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// normalizeFrameCode 归一化帧内业务 code：数字与数字字符串统一成数值串，
+// 缺失/null/空串/0 视为无 code。返回可直接嵌入 JSON 信封的 RawMessage（保留原始
+// 数字或字符串形态，避免 hasBusinessCode / codeMarker 类型口径失配）。
+func normalizeFrameCode(raw json.RawMessage) (json.RawMessage, string) {
+	t := strings.TrimSpace(string(raw))
+	if t == "" || t == "null" {
+		return nil, ""
+	}
+	dec := json.NewDecoder(strings.NewReader(t))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, ""
+	}
+	switch c := v.(type) {
+	case json.Number:
+		f, err := c.Float64()
+		if err != nil || f == 0 {
+			return nil, ""
+		}
+		return json.RawMessage(t), c.String()
+	case string:
+		s := strings.TrimSpace(c)
+		if s == "" || s == "0" {
+			return nil, ""
+		}
+		return json.RawMessage(t), s
+	default:
+		return nil, ""
+	}
 }
 
 // isModelParamInvalid 上游 11133 body 判定（code 11133 / extError.code=

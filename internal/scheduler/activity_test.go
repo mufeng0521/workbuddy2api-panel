@@ -579,14 +579,16 @@ func TestRunActivityNowGlobalErrorDoesNotSkipCN(t *testing.T) {
 	}
 }
 
-// TestCheckinStillSkipsGlobal 回归护栏：本次只放开活跃上报，签到仍跳过 global
-// （上游 a190252 明确「checkin/travel 门控不动」）。误删该 gate 会让国际版去打
-// CN 专属签到端点。
-func TestCheckinStillSkipsGlobal(t *testing.T) {
+// TestCheckinIncludesGlobal 回归护栏：国际版（realm=global）账号照常参与签到
+// （实测上游 /billing/meter/daily-checkin 可用，面板单号签到也不跳过 global）。
+// global 走无 /v2 前缀的首选路径；签到成功后本地标记今日已签。
+func TestCheckinIncludesGlobal(t *testing.T) {
 	withGlobalSwitch(t)
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
+		if r.URL.Path == "/billing/meter/daily-checkin" {
+			hits.Add(1)
+		}
 		w.Write([]byte(`{"code":0,"data":{}}`))
 	}))
 	defer srv.Close()
@@ -605,7 +607,10 @@ func TestCheckinStillSkipsGlobal(t *testing.T) {
 
 	s.RunCheckinNow()
 
-	if n := hits.Load(); n != 0 {
-		t.Errorf("checkin global 上游调用=%d want 0（签到仍应跳过 global）", n)
+	if n := hits.Load(); n != 1 {
+		t.Errorf("checkin global 上游调用=%d want 1（国际版签到应执行一次）", n)
+	}
+	if st, ok := p.Status("g1"); !ok || !st.CheckinDone {
+		t.Errorf("global 签到后 CheckinDone=%v ok=%v want true", st.CheckinDone, ok)
 	}
 }

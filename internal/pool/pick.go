@@ -153,10 +153,16 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		cost1k float64
 	}
 	ws := make([]weighted, 0, len(cands))
+	// 延迟基准中位数只按当前候选集算一次（O(n log n)），循环内每候选只做 O(1) 乘法；
+	// 开关关闭时不计算（零开销，保持旧行为）。
+	latRef := 0.0
+	if p.latencyAware {
+		latRef = latencyRefOf(cands)
+	}
 	for _, e := range cands {
 		ti, ci := costTier(e)
 		if ti == bestTier {
-			ws = append(ws, weighted{e: e, w: p.routingWeightOf(e, maxCredits, now), tier: ti, cost1k: ci})
+			ws = append(ws, weighted{e: e, w: p.routingWeightWithLatency(e, maxCredits, now, latRef), tier: ti, cost1k: ci})
 		}
 	}
 	if strategy := p.strategyForRealmLocked(realm); strategy != WeightedRandom {
@@ -236,7 +242,11 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 			}
 		}
 	} else {
-		e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集
+		// Top5 抽签沿用全集口径的 latRef（与上方 Top5 排序同一基准）：eligible 是
+		// 过滤后的 Top5 子集，若在此重算中位数会因样本不足退化为 1.0 或让子集内
+		// 慢号重新归一而变相提权。maxCredits 仍由 pickWeightedWithLatRef 按传入
+		// cands 自算（保持既有行为，此处只统一 latRef）。
+		e = p.pickWeightedWithLatRef(eligible, latRef) // eligible 保序 = top5 降序子集
 	}
 	if explored {
 		// 探索事件日志（可观测性）：选中号此时才确定，故在选中点打出。
@@ -317,6 +327,7 @@ func (p *Pool) floorBlockedForRealmModel(e *entry, model, realm string, now time
 // 直接返回 nil 由 handler 处置（503/切域）——详见下方过滤处注释。
 func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string) *auth.Auth {
 	var best *entry
+	var bestExp time.Time
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
 			continue
@@ -336,7 +347,20 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		if p.inFlightFull(e) {
 			continue
 		}
+		// 有效冷却截止 = 账号级 expiry 与「请求模型」的模型级 cooldown 中更晚者：
+		// 账号本身没冷却、只有该模型 6004 冷却且还剩 10m（超出探测窗口）时，
+		// 不能误捞去探测该模型（exp=10m → 被窗口过滤）；该模型冷却只剩 20s
+		// 即将到期时仍允许兜底探测。modelCooled 口径天然忽略 AuditOnly 与
+		// 已过期条目，这里保持一致：只把仍在生效且非 AuditOnly 的模型冷却
+		// 并入合并截止。
 		exp := e.expiry(now)
+		if model != "" {
+			if mc, ok := e.modelCooldowns[model]; ok && !mc.AuditOnly && !mc.Until.IsZero() && now.Before(mc.Until) {
+				if exp.IsZero() || mc.Until.After(exp) {
+					exp = mc.Until
+				}
+			}
+		}
 		if exp.IsZero() {
 			continue
 		}
@@ -347,14 +371,15 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		if exp.After(now.Add(p.fallbackProbeWindowOr())) {
 			continue
 		}
-		if best == nil || exp.Before(best.expiry(now)) {
+		if best == nil || exp.Before(bestExp) {
 			best = e
+			bestExp = exp
 		}
 	}
 	if best == nil {
 		return nil
 	}
-	log.Printf("WARN: [pool] fallback_earliest_expiry acct=%s until=%s kind=%s", logfmt.Label(best.a.UID, best.a.Nickname), best.expiry(now).Format(time.RFC3339), best.fallbackKind(now))
+	log.Printf("WARN: [pool] fallback_earliest_expiry acct=%s until=%s kind=%s", logfmt.Label(best.a.UID, best.a.Nickname), bestExp.Format(time.RFC3339), best.fallbackKind(now))
 	best.lastUsed = time.Now()
 	// 兜底同样是「选中」，必须与 pick() 正常路径、粘性命中路径（PickByUIDForModel）
 	// 一样推进 usedSeq/pickSeq：否则被兜底反复选中的账号 usedSeq 恒为 0，在 pick 的
@@ -389,7 +414,22 @@ var minPickGap = 100 * time.Millisecond
 // credits 全 0 时仍按 idleWeight 加权（不退化均匀随机）。
 // 权重为浮点，用 int64 定点（×1e6）抽签可保持确定性随机源注入（randInt64N 语义不变）。
 // 随机源优先用 p.randInt64N（仅供测试注入确定性），nil 时回退 math/rand/v2 全局源。
+//
+// 本入口按传入 cands 自算延迟基准中位数 latRef，供未持有全集基准的直接调用方
+// （含既有测试）使用；pick 路径请走 pickWeightedWithLatRef 复用全集口径 latRef。
 func (p *Pool) pickWeighted(cands []*entry) *entry {
+	latRef := 0.0
+	if p.latencyAware {
+		latRef = latencyRefOf(cands)
+	}
+	return p.pickWeightedWithLatRef(cands, latRef)
+}
+
+// pickWeightedWithLatRef 同 pickWeighted，但直接使用外部传入的延迟基准中位数
+// latRef，不再按 cands 重算（保证与候选全集 Top5 排序共享同一基准）。
+// latRef<=0 或开关关闭时延迟因子恒 1.0（见 routingWeightWithLatency）。
+// maxCredits 仍按传入 cands 计算（与既有 pickWeighted 行为一致）。
+func (p *Pool) pickWeightedWithLatRef(cands []*entry, latRef float64) *entry {
 	now := time.Now()
 	var maxCredits int64
 	for _, e := range cands {
@@ -401,7 +441,7 @@ func (p *Pool) pickWeighted(cands []*entry) *entry {
 	weights := make([]int64, len(cands))
 	var total int64
 	for i, e := range cands {
-		w := p.routingWeightOf(e, maxCredits, now)
+		w := p.routingWeightWithLatency(e, maxCredits, now, latRef)
 		weights[i] = int64(w * scale)
 		total += weights[i]
 	}
@@ -466,6 +506,17 @@ func (p *Pool) routingWeightOf(e *entry, maxCredits int64, now time.Time) float6
 		return w * expiringVirtualSlots
 	}
 	return w
+}
+
+// routingWeightWithLatency 在 routingWeightOf 之上再乘延迟因子（latRef 为候选集
+// 延迟中位数，由 latencyRefOf 在外层算一次后传入）。开关关闭 / ref<=0 / 无样本 /
+// 临期豁免时因子恒 1.0，结果与 routingWeightOf 完全一致。
+func (p *Pool) routingWeightWithLatency(e *entry, maxCredits int64, now time.Time, latRef float64) float64 {
+	w := p.routingWeightOf(e, maxCredits, now)
+	if !p.latencyAware || latRef <= 0 {
+		return w
+	}
+	return w * p.latencyFactorOf(e, latRef, now)
 }
 
 // SetCredits 更新账号余额。

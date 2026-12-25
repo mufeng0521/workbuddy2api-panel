@@ -102,6 +102,40 @@ func TestChatStatsReaderTTFBOnlyOnDataFrame(t *testing.T) {
 	}
 }
 
+// TestChatStatsReaderFirstFrameAt 断言首个 data 帧同时记录绝对时刻 FirstFrameAt
+// 与相对起点耗时 TTFB（二者来自同一时刻），无 data 帧时 FirstFrameAt 保持零值。
+func TestChatStatsReaderFirstFrameAt(t *testing.T) {
+	start := time.Now()
+	r := newChatStatsReaderSince(strings.NewReader(sseOK), start)
+	time.Sleep(30 * time.Millisecond)
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		t.Fatalf("copy: %v", err)
+	}
+	after := time.Now()
+	ff := r.FirstFrameAt()
+	if ff.IsZero() {
+		t.Fatal("FirstFrameAt() must be non-zero after first data frame")
+	}
+	if ff.Before(start) || ff.After(after) {
+		t.Errorf("FirstFrameAt()=%v want within [%v, %v]", ff, start, after)
+	}
+	if r.TTFB() < 30*time.Millisecond {
+		t.Errorf("TTFB()=%v want >=30ms", r.TTFB())
+	}
+	if ff.Sub(start) != r.TTFB() {
+		t.Errorf("FirstFrameAt().Sub(start)=%v want == TTFB()=%v", ff.Sub(start), r.TTFB())
+	}
+
+	// 非 data 行与 [DONE] 不触发首帧；从未收到 data 帧时 FirstFrameAt 为零值。
+	var empty chatStatsReader
+	empty.start = time.Now()
+	empty.parseSSELine("event: ping")
+	empty.parseSSELine("data: [DONE]")
+	if !empty.FirstFrameAt().IsZero() || empty.TTFB() != 0 {
+		t.Errorf("no data frame must leave FirstFrameAt zero and TTFB 0: frame=%v ttfb=%v", empty.FirstFrameAt(), empty.TTFB())
+	}
+}
+
 func TestChatStatsReaderBytesPassthrough(t *testing.T) {
 	sse := "data: {\"content\":\"你好\"}\n\ndata: [DONE]\n\n"
 	r := newChatStatsReaderSince(strings.NewReader(sse), time.Now())

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +48,11 @@ type Config struct {
 	ActivityDisabled bool
 	// KeepaliveDisabled 显式关闭 token 保活排程（schedule.keepalive_enabled=false）。
 	KeepaliveDisabled bool
+	// KeepaliveRefreshWindow 自动排程保活的「临期」刷新窗口（可选）：默认 0 =
+	// 不裁剪，每天定时全量滚动刷新 RT（上游 RT 寿命未经实测，不赌 AT 到期前才刷）；
+	// 设 >0 才只刷新 ExpiresAt 距现在 <= window（或已过期/到期时间未知）的账号。
+	// 手动触发（RunKeepaliveNow）不受限。
+	KeepaliveRefreshWindow time.Duration
 	// BlackcatDisabled 显式关闭夜猫子排程（schedule.blackcat_enabled=false）。
 	BlackcatDisabled bool
 	// GrowthDisabled 显式关闭成长任务自动排程（schedule.growth_enabled=false）。
@@ -56,6 +63,13 @@ type Config struct {
 	// 缺省 false = 保持「禁用的跳过」既有语义；打开后禁用号照常签到保号，但**仍不参与
 	// 选号**——pool.pick 侧的 disabled 过滤与本开关无关。
 	IncludeDisabledInTasks bool
+
+	// StrictEnterpriseSessionGate 严格企业会话门控（features.strict_enterprise_session_gate）。
+	// 默认 false：enterpriseId 为空的个人号即便 JWT 带 token_source=enterprise_switch 也正常执行
+	// 成长/活跃/连登/旅行/夜猫子任务（2026-12-25 线上实测该类 CN 个人号 token 普遍带此 claim，
+	// 但个人任务/连登礼包均正常计分）。置 true 恢复 2026-10-12 的旧行为（按 IsEnterpriseSession 跳过）。
+	// 真企业号（IsEnterprise()=true，EnterpriseID 非空）无论此开关如何始终跳过。
+	StrictEnterpriseSessionGate bool
 
 	// GrowthHook 成长任务队列执行回调（panel.RunGrowthQueueOnce：扫描全部账号
 	// 待办并执行，与面板「执行全部待办」按钮同管线）。调度器只管时点不管实现——
@@ -76,6 +90,15 @@ type Scheduler struct {
 	// 避免同日多趟对上游重试轰炸；进程重启即清零（无需持久化）。
 	mu         sync.Mutex
 	adoptTried map[string]string
+
+	// keepaliveMu 防重入：自动排程 TryLock 失败跳过本轮（避免与手动/上一轮叠加），
+	// 手动 RunKeepaliveNow 阻塞等待当前轮结束后再跑（不丢操作、不并发叠加）。
+	keepaliveMu sync.Mutex
+
+	// keepaliveGapFn / keepaliveManualGapFn 保活账号间间隔（实例字段，测试可置 0）：
+	// 自动排程默认 2s~5s 随机抖动，手动触发默认 300ms 温和间隔。
+	keepaliveGapFn       func() time.Duration
+	keepaliveManualGapFn func() time.Duration
 
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
 	// rearmSchedule/rearmBalance/rearmSweep 是「排程已变，立即重算」通知：Run 与
@@ -117,11 +140,13 @@ func New(cfg Config) *Scheduler {
 		cfg.BlackcatHours = []int{23}
 	}
 	return &Scheduler{
-		cfg:           cfg,
-		adoptTried:    make(map[string]string),
-		rearmSchedule: make(chan struct{}, 1),
-		rearmBalance:  make(chan struct{}, 1),
-		rearmSweep:    make(chan struct{}, 1),
+		cfg:                  cfg,
+		adoptTried:           make(map[string]string),
+		rearmSchedule:        make(chan struct{}, 1),
+		rearmBalance:         make(chan struct{}, 1),
+		rearmSweep:           make(chan struct{}, 1),
+		keepaliveGapFn:       defaultKeepaliveAutoGap,
+		keepaliveManualGapFn: func() time.Duration { return keepaliveManualGapDefault },
 	}
 }
 
@@ -172,6 +197,35 @@ func (s *Scheduler) SetIncludeDisabledInTasks(v bool) {
 	s.schedMu.Lock()
 	s.cfg.IncludeDisabledInTasks = v
 	s.schedMu.Unlock()
+}
+
+// SetStrictEnterpriseSessionGate 热更新严格企业切换会话门控
+// （features.strict_enterprise_session_gate）。
+func (s *Scheduler) SetStrictEnterpriseSessionGate(v bool) {
+	s.schedMu.Lock()
+	s.cfg.StrictEnterpriseSessionGate = v
+	s.schedMu.Unlock()
+}
+
+// StrictEnterpriseSessionGateEnabled 只读返回当前严格企业切换会话门控开关（供面板侧同口径过滤）。
+func (s *Scheduler) StrictEnterpriseSessionGateEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return s.cfg.StrictEnterpriseSessionGate
+}
+
+// skipGrowthTaskAccount 成长/行为类任务账号过滤统一入口：
+//   - 真企业号（enterpriseId 非空，IsEnterprise()==true）始终跳过（无个人成长体系）；
+//   - enterpriseId 为空的个人号默认照常执行（即便 JWT 带 token_source=enterprise_switch）；
+//     仅当 StrictEnterpriseSessionGate=true 时才按 IsEnterpriseSession() 额外跳过。
+func (s *Scheduler) skipGrowthTaskAccount(a *auth.Auth) bool {
+	if a == nil || a.IsEnterprise() {
+		return true
+	}
+	return s.StrictEnterpriseSessionGateEnabled() && a.IsEnterpriseSession()
 }
 
 func (s *Scheduler) Reconfigure(checkinHours, travelHours, activityHours, keepaliveHours, blackcatHours, growthHours []int,
@@ -424,7 +478,9 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			case taskActivity:
 				s.runActivity(ctx)
 			case taskKeepalive:
-				s.RunKeepaliveNow()
+				// 定时排程默认全量滚动刷 RT（可用 KeepaliveRefreshWindow>0 启用临期
+				// 窗口），账号间隔 + 429 熔断；手动「立即保活」走 RunKeepaliveNow。
+				s.runKeepalive(ctx, false)
 			case taskBlackcat:
 				s.RunBlackcatNow()
 			case taskGrowth:
@@ -474,12 +530,8 @@ func (s *Scheduler) RunCheckinNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		// D4 门控：realm=global 账号无签到体系，直接跳过（不发起任何上游调用，避免风控）。
-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
-		// 按 CN 处理——这是逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
-		if a.IsGlobal() {
-			continue
-		}
+		// 国际版（realm=global）账号照常签到：实测上游每日签到接口
+		// /billing/meter/daily-checkin（404 回退 /v2/...）可用，面板单号签到亦不跳过 global。
 		// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
 		// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——
 		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
@@ -550,16 +602,16 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		// 点亮 growth 连登天数 / 解锁 first_buddy 领养——这两者对企业号都是 403
 		// （「growth system is only available for personal users」），即**零收益**。
 		// 该类"静默无效"最易被忽略（日志无异常），故显式跳过，不给上游多发一次请求。
-		// 企业切换会话（token_source=enterprise_switch）同跳：report 返回 200 却被
-		// 上游静默丢弃（连登不涨），同样是零收益（见 auth.IsEnterpriseSession）。
-		if a.IsEnterpriseSession() {
+		// enterpriseId 为空的个人号（含带 token_source=enterprise_switch 的常规授权 token）
+		// 默认照常上报；真企业号始终跳过，严格会话门控开关开启时才按旧口径跳过切换会话。
+		if s.skipGrowthTaskAccount(a) {
 			continue
 		}
 		// global 账号同样上报（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上 code=0 OK，
 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切，
 		// 无需改动 upstream。此处曾按「D4 门控：global 无活跃体系」跳过 global，实测该
 		// 判断不成立——国际版 /v2/report 可用，跳过即国际版账号永远点不亮连登（上游
-		// a190252 同口径修复）。checkin/travel 的 global 门控不受影响，仍跳过。
+		// a190252 同口径修复）。travel 的 global 门控不受影响，仍跳过；签到已放开 global。
 		if !first {
 			if !sleepCtx(ctx, activityAccountDelay) {
 				return // 优雅停机：不等限速睡满，剩余账号下轮再报
@@ -571,7 +623,7 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
 			continue
 		}
-		s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检
+		s.checkActivityStreakAsync(ctx, a) // 上报成功 → 带延迟容忍回读 streak 自检
 	}
 }
 
@@ -596,7 +648,66 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 	return false
 }
 
+// activityStreakRecheckDelays 上报后回读 streak 的重试等待间隔（容忍上游异步计分延迟）。
+// 2026-12-25 线上实测：/v2/report 返回 200 后立即回读 days 仍为 0 的号，在约 1 分钟内
+// 陆续变为 days>=1 全部点亮——立即回读会把正常异步延迟误判成「静默丢弃」。变量化供测试置空加速。
+var activityStreakRecheckDelays = []time.Duration{5 * time.Second, 10 * time.Second}
+
+// checkActivityStreakAsync 上报成功后的异步容忍自检：首次回读 days>0 立即返回 true（点亮）；
+// days==0 或回读失败时启动后台 goroutine 按 activityStreakRecheckDelays 等待重读（ctx 取消立即停止），
+// 不阻塞活跃上报主遍历（避免数十账号各重试 15s 把整轮上报拉长十几分钟）。
+// 首个返回值表示「首次同步回读已确认点亮」；checkActivityStreak 保留单次同步语义供既有单测使用。
+func (s *Scheduler) checkActivityStreakAsync(ctx context.Context, a *auth.Auth) bool {
+	if !s.checkActivityStreak(a) {
+		return true
+	}
+	go func() {
+		for _, d := range activityStreakRecheckDelays {
+			if d > 0 && !sleepCtx(ctx, d) {
+				return // 优雅停机/ctx 取消：放弃剩余重读
+			}
+			if !s.checkActivityStreak(a) {
+				return // 异步重读已点亮，日志已打印 days
+			}
+		}
+	}()
+	return false
+}
+
+// keepaliveRefreshWindowDefault 自动保活的默认临期窗口：0 = 不裁剪，每天定时
+// 全量滚动刷新 RT。上游 RT 寿命未经实测（只实测了 AT 的 expiresIn≈60d），默认
+// 不拿全量保活去赌「AT 到期前才刷 RT」——闲置号若 RT 寿命短于 AT 会静默失效成
+// 12153；设 >0（如 24h）才启用临期窗口，只刷窗口内的号。保活 429 的根因是「全池
+// 零间隔瞬时并发」，由账号间隔 + 429 熔断解决，不靠砍刷新频率。
+const keepaliveRefreshWindowDefault time.Duration = 0
+
+// keepaliveManualGapDefault 手动「立即保活」账号间温和间隔（老测试池最多 2 个号
+// 仅多睡 ~0.3s）；自动排程用 2s~5s 随机抖动避免同相位批量撞上游 refresh 限流。
+const keepaliveManualGapDefault = 300 * time.Millisecond
+
+// defaultKeepaliveAutoGap 自动保活账号间随机间隔：2s + [0, 3s] 抖动。
+func defaultKeepaliveAutoGap() time.Duration {
+	return 2*time.Second + time.Duration(rand.IntN(3001))*time.Millisecond
+}
+
+// keepaliveGapDuration 本轮保活账号间间隔：手动/自动分别取实例字段，nil 回落默认。
+func (s *Scheduler) keepaliveGapDuration(force bool) time.Duration {
+	if force {
+		if s.keepaliveManualGapFn != nil {
+			return s.keepaliveManualGapFn()
+		}
+		return keepaliveManualGapDefault
+	}
+	if s.keepaliveGapFn != nil {
+		return s.keepaliveGapFn()
+	}
+	return defaultKeepaliveAutoGap()
+}
+
 // RunKeepaliveNow 立即对所有账号刷新 token；session 死亡的自动禁用。
+// 手动/外部显式触发保持全量强刷语义（不受临期窗口限制）：面板「立即保活」按钮
+// 与既有测试依赖该语义；定时排程走 runKeepalive(ctx, false)。
+// 与自动排程并发时阻塞等待当前轮结束再跑（防手动连点/与定时保活叠加）。
 // 禁用账号默认跳过；若 schedule.include_disabled_in_tasks 打开，禁用号也会续期 token
 // （这是轮换用法下把闲置号保持可用的关键），但**不再对已禁用的号重复计数 12153**——
 // 它已经是终态，再计一次只会打出一行「— 禁用」的误导日志。
@@ -604,8 +715,33 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
 func (s *Scheduler) RunKeepaliveNow() {
+	s.runKeepalive(context.Background(), true)
+}
+
+// runKeepalive 保活主流程。force=true（手动触发）全量强刷，账号间隔 300ms；
+// force=false（定时排程）默认全量刷（仅当配置 KeepaliveRefreshWindow > 0 时跳过
+// 未临期账号），账号间隔 2s~5s 随机抖动。遇 429 立即熔断本轮（不写 Pool.Cooldown：
+// 保活本轮不会重试该号，写账号级冷却会误伤健康聊天号并擦掉 6004 模型级冷却）。
+// ctx 取消时在账号间隔处立即收尾。
+func (s *Scheduler) runKeepalive(ctx context.Context, force bool) {
+	if force {
+		s.keepaliveMu.Lock()
+	} else if !s.keepaliveMu.TryLock() {
+		log.Printf("keepalive: previous round still running, skip this tick")
+		return
+	}
+	defer s.keepaliveMu.Unlock()
+
 	includeDisabled := s.includeDisabledInTasks()
+	window := s.keepaliveRefreshWindow()
+	type keepaliveTarget struct {
+		st pool.Status
+		a  *auth.Auth
+	}
+	checked, skipped := 0, 0
+	var targets []keepaliveTarget
 	for _, st := range s.cfg.Pool.List() {
+		checked++
 		if st.Disabled && !includeDisabled {
 			continue
 		}
@@ -613,21 +749,60 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
-					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
-				}
-			}
+		if !force && window > 0 && !a.NeedsRefresh(window) {
+			skipped++
 			continue
 		}
-		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
-		if err := a.SaveAtomic(); err != nil {
-			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+		targets = append(targets, keepaliveTarget{st: st, a: a})
+	}
+	refreshed := 0
+	defer func() {
+		log.Printf("keepalive: checked %d accounts, refreshed %d (skip not-near-expiry %d)", checked, refreshed, skipped)
+	}()
+	for i, t := range targets {
+		st, a := t.st, t.a
+		err := s.cfg.Upstream.RefreshToken(a)
+		if err != nil {
+			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+			var ue *upstream.Error
+			isUE := errors.As(err, &ue)
+			if isUE && ue.Kind == upstream.ErrSessionDead {
+				if !st.Disabled && s.cfg.Pool.NoteSessionDead(st.UID) {
+					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+				}
+			} else if isUE && (ue.Kind == upstream.ErrSoftRate || ue.Status == http.StatusTooManyRequests || ue.RetryAfter > 0) {
+				// 不写 Pool.Cooldown：保活本轮不重试该号，账号级冷却会拖累聊天选号
+				// 且擦掉该号已有的 6004 模型级冷却；熔断本轮即可保住剩余账号。
+				log.Printf("WARN: keepalive %s: 429 rate limited，本轮保活熔断（剩余 %d 个账号不再刷新）",
+					logfmt.Label(st.UID, st.Nickname), len(targets)-1-i)
+				return
+			}
+			// 其它错误（5xx/网络等）：只记日志继续下一个，不写 Pool.Cooldown。
+		} else {
+			s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
+			if err := a.SaveAtomic(); err != nil {
+				log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+			}
+			refreshed++
+		}
+		// 实际发过一次 RefreshToken 且后面还有待刷账号才间隔；ctx 取消立即收尾。
+		if i+1 < len(targets) {
+			if d := s.keepaliveGapDuration(force); d > 0 && !sleepCtx(ctx, d) {
+				return
+			}
 		}
 	}
+}
+
+// keepaliveRefreshWindow 当前自动保活临期窗口；<=0 表示不裁剪（默认全量滚动刷）。
+func (s *Scheduler) keepaliveRefreshWindow() time.Duration {
+	s.schedMu.Lock()
+	w := s.cfg.KeepaliveRefreshWindow
+	s.schedMu.Unlock()
+	if w <= 0 {
+		return keepaliveRefreshWindowDefault
+	}
+	return w
 }
 
 // poolExpiryBuckets 把 upstream 的按日到期批次转换为 pool 结构。两个包字段同构，

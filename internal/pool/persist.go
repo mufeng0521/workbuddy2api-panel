@@ -97,7 +97,10 @@ func (p *Pool) startFlusher() {
 			case <-t.C:
 				p.mu.Lock()
 				if p.dirty.Swap(false) {
-					p.saveLocked()
+					if err := p.saveLocked(); err != nil {
+						// 落盘失败：把 dirty 置回，下个 flush 周期重试，避免这次变更永久丢失。
+						p.dirty.Store(true)
+					}
 				}
 				p.mu.Unlock()
 			case <-stopCh:
@@ -111,7 +114,10 @@ func (p *Pool) startFlusher() {
 func (p *Pool) Flush() {
 	p.mu.Lock()
 	if p.dirty.Swap(false) {
-		p.saveLocked()
+		if err := p.saveLocked(); err != nil {
+			// 落盘失败：dirty 置回，留给下一个 flusher 周期重试（与后台路径同口径）。
+			p.dirty.Store(true)
+		}
 	}
 	p.mu.Unlock()
 }
@@ -203,7 +209,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 				if e.modelCooldowns == nil {
 					e.modelCooldowns = map[string]modelCooldown{}
 				}
-				e.modelCooldowns[m] = modelCooldown{Until: mc.Until, ResetAt: mc.ResetAt, Reason: mc.Reason, AuditOnly: mc.AuditOnly}
+				e.modelCooldowns[m] = modelCooldown{Until: mc.Until, ResetAt: mc.ResetAt, Reason: mc.Reason, Hits: mc.Hits, AuditOnly: mc.AuditOnly}
 			}
 		}
 		// 成本账本：惰性过滤过期（modelCostTTL 外不恢复）+ 剔除结构破损条目
@@ -237,27 +243,36 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.applyAccountsLocked(s.Accounts)
 	p.restoreSchedulingLocked(s.Scheduling)
 }
-func (p *Pool) saveLocked() {
+
+// saveLocked 把当前内存状态原子落盘并镜像 Redis 快照。调用方必须已持 p.mu。
+// 失败时已按节流口径记录日志、递增 persistFails 并返回错误；调用方负责把 dirty
+// 置回以便下一个 flush 周期重试。
+func (p *Pool) saveLocked() error {
 	if p.stateFp == "" {
-		return
+		return nil
 	}
 	sf := p.stateOverviewLocked()
 	raw, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
 		p.notePersistFail(err)
-		return
+		return err
 	}
 	if dir := filepath.Dir(p.stateFp); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			p.notePersistFail(err)
+			return err
+		}
 	}
 	tmp := p.stateFp + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	if err := writeFileSync(tmp, raw); err != nil {
+		_ = os.Remove(tmp)
 		p.notePersistFail(err)
-		return
+		return err
 	}
 	if err := os.Rename(tmp, p.stateFp); err != nil {
+		_ = os.Remove(tmp)
 		p.notePersistFail(err)
-		return
+		return err
 	}
 	if p.persistFails > 0 {
 		// 从连续失败中恢复：打一条恢复日志，避免"错误打完却无人知道已恢复"。
@@ -271,6 +286,25 @@ func (p *Pool) saveLocked() {
 			p.store.SaveState(snapRaw)
 		}
 	}
+	return nil
+}
+
+// writeFileSync 写临时文件并 fsync 后关闭：保证 rename 前数据已真正落到磁盘，
+// 避免断电/崩溃后 state.json 出现 0 字节或半截内容。失败时由调用方清理 tmp。
+func writeFileSync(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // notePersistFail 记录一次本地 state.json 落盘失败，并按节流规则决定是否打日志：
@@ -325,7 +359,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			u := e.degradeUntil
 			s.DegradeUntil = &u
 		}
-		// 模型级独立冷却：惰性过滤已过期条目（Hits 不落盘，重启后 11102 退避从基数重学）。
+		// 模型级独立冷却：惰性过滤已过期条目（Hits 一并落盘，11102 指数退避跨重启保留）。
 		if len(e.modelCooldowns) > 0 {
 			for m, mc := range e.modelCooldowns {
 				if mc.Until.IsZero() || !now.Before(mc.Until) {
@@ -334,7 +368,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 				if s.ModelCooldowns == nil {
 					s.ModelCooldowns = map[string]stateModelCooldown{}
 				}
-				s.ModelCooldowns[m] = stateModelCooldown{Until: mc.Until, ResetAt: mc.ResetAt, Reason: mc.Reason, AuditOnly: mc.AuditOnly}
+				s.ModelCooldowns[m] = stateModelCooldown{Until: mc.Until, ResetAt: mc.ResetAt, Reason: mc.Reason, Hits: mc.Hits, AuditOnly: mc.AuditOnly}
 			}
 		}
 		// 成本账本：惰性过滤过期观测（modelCostTTL 外不写——陈旧价格不复活）。

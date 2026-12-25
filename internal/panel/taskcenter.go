@@ -222,16 +222,14 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 			if a.IsGlobal() {
 				return
 			}
-			// 企业版门控：同上（企业版无个人成长体系，任务端点上游一律 403）。
-			// 企业切换会话（token_source=enterprise_switch）同跳：任务列表读得到，
-			// 但执行后行为事件被上游静默丢弃（200 不计分）——每项都是零收益白跑
-			// （含 expert_5 等真实对话配额），故不入队并给出重登指引（见
-			// auth.IsEnterpriseSession）。
+			// 企业门控：真企业号（enterpriseId 非空）无个人成长体系不入队；
+			// enterpriseId 为空的个人号（含带 enterprise_switch 的常规 token）默认入队执行，
+			// 仅在严格会话门控开关开启时跳过切换会话。
 			if a.IsEnterprise() {
 				return
 			}
-			if a.IsEnterpriseSession() {
-				log.Printf("panel: WARN 队列跳过 uid=%s nickname=%q：凭证为企业切换会话（token_source=enterprise_switch），成长任务行为事件会被上游静默丢弃；请移除该账号，在浏览器退出企业切换（个人身份）后重新登录", a.UID, a.Nickname)
+			if p.strictEnterpriseSessionGate() && a.IsEnterpriseSession() {
+				log.Printf("panel: WARN 队列跳过 uid=%s nickname=%q：strict_enterprise_session_gate=true 且凭证为 enterprise_switch 会话", a.UID, a.Nickname)
 				return
 			}
 			if growth {

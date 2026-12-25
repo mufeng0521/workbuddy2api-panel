@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -2343,5 +2344,1141 @@ func TestModelsHiddenFiltered(t *testing.T) {
 	}
 	if ids["cn:deepseek-v3"] {
 		t.Errorf("hidden model leaked into /v1/models: ids=%v", ids)
+	}
+}
+
+// newRefreshFakeUpstream 构造可区分 lazy refresh 与 chat 的 fake upstream。
+// refresh 回调返回 (status, body, header, err)；err 非 nil 模拟传输层失败。
+func newRefreshFakeUpstream(t *testing.T, refresh func() (int, string, http.Header, error), chat func(authz string) (int, string, bool)) *upstream.Client {
+	t.Helper()
+	return &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/v2/plugin/auth/token/refresh") {
+				status, body, hdr, err := refresh()
+				if err != nil {
+					return nil, err
+				}
+				if hdr == nil {
+					hdr = http.Header{}
+				}
+				if hdr.Get("Content-Type") == "" {
+					hdr.Set("Content-Type", "application/json")
+				}
+				return &http.Response{StatusCode: status, Header: hdr, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}
+			status, body, isStream := chat(r.Header.Get("Authorization"))
+			ct := "application/json"
+			if isStream {
+				ct = "text/event-stream"
+			}
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{ct}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+}
+
+// TestLazyRefreshRateLimitDoesNotFeedBreakerAndArmsGate 懒刷新遇 429（Retry-After: 120）：
+// 不 NoteError/NoteFailures/不熔断，只给该号软冷却 + 打开进程级退避闸；紧接着另一个
+// 同样 NeedsRefresh 但 token 尚未过期的号跳过 refresh，直接用现有 token 聊天成功。
+func TestLazyRefreshRateLimitDoesNotFeedBreakerAndArmsGate(t *testing.T) {
+	fastRotation(t)
+	var refreshCalls, chatCalls atomic.Int32
+	up := newRefreshFakeUpstream(t, func() (int, string, http.Header, error) {
+		refreshCalls.Add(1)
+		hdr := http.Header{}
+		hdr.Set("Retry-After", "120")
+		return http.StatusTooManyRequests, `{"code":11140,"msg":"rate limiting"}`, hdr, nil
+	}, func(authz string) (int, string, bool) {
+		chatCalls.Add(1)
+		if authz != "Bearer at-r2" {
+			return 500, `{"code":500,"msg":"unexpected account"}`, false
+		}
+		return 200, sseOK, false
+	})
+	exp := time.Now().Add(5 * time.Minute).Unix()
+	p := testPoolWith(
+		&auth.Auth{UID: "r1", AccessToken: "at-r1", RefreshToken: "rt-r1", ExpiresAt: exp},
+		&auth.Auth{UID: "r2", AccessToken: "at-r2", RefreshToken: "rt-r2", ExpiresAt: exp},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s (want 200 via r2 with existing token)", rec.Code, rec.Body)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refresh calls=%d want 1 (backoff gate must skip r2 refresh)", got)
+	}
+	if got := chatCalls.Load(); got != 1 {
+		t.Fatalf("chat calls=%d want 1 (r1 must not chat after refresh failure)", got)
+	}
+	st1, ok := p.Status("r1")
+	if !ok {
+		t.Fatal("r1 missing")
+	}
+	if st1.Disabled {
+		t.Errorf("r1 must not be disabled: %+v", st1)
+	}
+	if st1.ErrTotal != 0 || st1.BreakerFails != 0 || st1.ConsecutiveFails != 0 {
+		t.Errorf("refresh 429 must not feed NoteError/NoteFailures: %+v", st1)
+	}
+	if !st1.Cooling || st1.CoolKind != "soft_rate" {
+		t.Errorf("r1 should be in soft cooldown: %+v", st1)
+	}
+	if st1.Reason != "token refresh rate limited / retry-after" {
+		t.Errorf("r1 reason=%q", st1.Reason)
+	}
+	if st1.CoolRemaining < 100 || st1.CoolRemaining > 121 {
+		t.Errorf("r1 cool_remaining_sec=%d want ~120 (Retry-After)", st1.CoolRemaining)
+	}
+	gate := time.Unix(0, h.refreshBackoffUntil.Load())
+	if !gate.After(time.Now()) || gate.After(time.Now().Add(3*time.Minute)) {
+		t.Errorf("refresh backoff gate=%v want ~now+120s", gate)
+	}
+	st2, _ := p.Status("r2")
+	if st2.Cooling || st2.Disabled {
+		t.Errorf("r2 should remain healthy: %+v", st2)
+	}
+}
+
+// TestLazyRefreshTransientFailureShortCooldownNoBreaker 懒刷新遇 500/网络错误：
+// 短软冷却当前号（2m），不 NoteError/NoteFailures/不熔断，且不打开 429 退避闸。
+func TestLazyRefreshTransientFailureShortCooldownNoBreaker(t *testing.T) {
+	fastRotation(t)
+	cases := []struct {
+		name    string
+		refresh func() (int, string, http.Header, error)
+	}{
+		{"http 500", func() (int, string, http.Header, error) {
+			return http.StatusInternalServerError, `{"code":500,"msg":"internal error"}`, nil, nil
+		}},
+		{"network error", func() (int, string, http.Header, error) {
+			return 0, "", nil, errors.New("dial tcp: connection reset by peer")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var refreshCalls, chatCalls atomic.Int32
+			up := newRefreshFakeUpstream(t, func() (int, string, http.Header, error) {
+				refreshCalls.Add(1)
+				return tc.refresh()
+			}, func(authz string) (int, string, bool) {
+				chatCalls.Add(1)
+				return 200, sseOK, false
+			})
+			p := testPoolWith(&auth.Auth{
+				UID: "r1", AccessToken: "at-r1", RefreshToken: "rt-r1",
+				ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+			})
+			h := NewHandler(Config{Pool: p, Upstream: up})
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+				strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("code=%d want 503 body=%s", rec.Code, rec.Body)
+			}
+			if got := refreshCalls.Load(); got != 1 {
+				t.Fatalf("refresh calls=%d want 1", got)
+			}
+			if got := chatCalls.Load(); got != 0 {
+				t.Fatalf("chat calls=%d want 0 (refresh failed, account must not be reused)", got)
+			}
+			st, _ := p.Status("r1")
+			if st.Disabled {
+				t.Errorf("r1 must not be disabled: %+v", st)
+			}
+			if st.ErrTotal != 0 || st.BreakerFails != 0 || st.ConsecutiveFails != 0 {
+				t.Errorf("transient refresh failure must not feed breaker/failures: %+v", st)
+			}
+			if !st.Cooling || st.CoolKind != "soft_rate" {
+				t.Errorf("r1 should be in short soft cooldown: %+v", st)
+			}
+			if st.Reason != "token refresh transient failure" {
+				t.Errorf("r1 reason=%q", st.Reason)
+			}
+			if st.CoolRemaining < 110 || st.CoolRemaining > 121 {
+				t.Errorf("r1 cool_remaining_sec=%d want ~120", st.CoolRemaining)
+			}
+			if got := h.refreshBackoffUntil.Load(); got != 0 {
+				t.Errorf("refresh backoff gate must stay disarmed for non-429 error, got %v", time.Unix(0, got))
+			}
+		})
+	}
+}
+
+// TestLazyRefreshFailurePreservesModelCooldown 懒刷新失败走 CooldownAuthOnly：
+// 不擦除该号已有 6004 模型级冷却；429 Retry-After: 20 的账号级冷却被提升到
+// 60s 下限（严格大于池默认 30s 全冷却兜底探测窗口）。
+func TestLazyRefreshFailurePreservesModelCooldown(t *testing.T) {
+	fastRotation(t)
+	cases := []struct {
+		name        string
+		refresh     func() (int, string, http.Header, error)
+		wantStatus  int
+		wantMinCool int64
+		wantMaxCool int64
+		wantGate    bool
+	}{
+		{"http 500", func() (int, string, http.Header, error) {
+			return http.StatusInternalServerError, `{"code":500,"msg":"internal error"}`, nil, nil
+		}, http.StatusServiceUnavailable, 110, 121, false},
+		{"429 retry-after 20", func() (int, string, http.Header, error) {
+			hdr := http.Header{}
+			hdr.Set("Retry-After", "20")
+			return http.StatusTooManyRequests, `{"code":11140,"msg":"rate limiting"}`, hdr, nil
+		}, http.StatusTooManyRequests, 55, 61, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var refreshCalls atomic.Int32
+			up := newRefreshFakeUpstream(t, func() (int, string, http.Header, error) {
+				refreshCalls.Add(1)
+				return tc.refresh()
+			}, func(authz string) (int, string, bool) {
+				return 200, sseOK, false
+			})
+			p := testPoolWith(&auth.Auth{
+				UID: "r1", AccessToken: "at-r1", RefreshToken: "rt-r1",
+				ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+			})
+			const preservedModel = "glm-5.3"
+			p.CooldownSoftForModel("r1", time.Minute, time.Now().Add(50*time.Minute), preservedModel, "6004 model rate limit")
+			h := NewHandler(Config{Pool: p, Upstream: up})
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+				strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("code=%d want %d body=%s", rec.Code, tc.wantStatus, rec.Body)
+			}
+			if got := refreshCalls.Load(); got != 1 {
+				t.Fatalf("refresh calls=%d want 1", got)
+			}
+			st, _ := p.Status("r1")
+			if st.Disabled {
+				t.Errorf("r1 must not be disabled: %+v", st)
+			}
+			if !st.Cooling || st.CoolKind != "soft_rate" {
+				t.Errorf("r1 should be in soft cooldown: %+v", st)
+			}
+			if st.CoolRemaining < tc.wantMinCool || st.CoolRemaining > tc.wantMaxCool {
+				t.Errorf("r1 cool_remaining_sec=%d want [%d,%d]", st.CoolRemaining, tc.wantMinCool, tc.wantMaxCool)
+			}
+			// CooldownAuthOnly 不得擦除该号已有 6004 模型级冷却（仍在限额台账里）。
+			found6004 := false
+			for _, rm := range st.RateLimitedModels {
+				if rm.Model == preservedModel && rm.Kind == "rate_limit" {
+					found6004 = true
+				}
+			}
+			if !found6004 {
+				t.Fatalf("model cooldown %q was erased by lazy refresh failure: %+v", preservedModel, st.RateLimitedModels)
+			}
+			gateArmed := h.refreshBackoffUntil.Load() != 0
+			if gateArmed != tc.wantGate {
+				t.Errorf("refresh gate armed=%v want %v", gateArmed, tc.wantGate)
+			}
+		})
+	}
+}
+
+// TestLazyRefreshGateExpiredTokenCooldownAuthOnly 退避闸内 token 已过期：不调
+// RefreshToken，改用 CooldownAuthOnly 冷却 2m（>30s 探测窗口）并保留模型级冷却。
+func TestLazyRefreshGateExpiredTokenCooldownAuthOnly(t *testing.T) {
+	fastRotation(t)
+	var refreshCalls atomic.Int32
+	up := newRefreshFakeUpstream(t, func() (int, string, http.Header, error) {
+		refreshCalls.Add(1)
+		return 200, `{"code":0,"data":{"accessToken":"new","refreshToken":"new","expiresIn":3600}}`, nil, nil
+	}, func(authz string) (int, string, bool) {
+		return 200, sseOK, false
+	})
+	p := testPoolWith(&auth.Auth{
+		UID: "r1", AccessToken: "at-r1", RefreshToken: "rt-r1",
+		ExpiresAt: time.Now().Add(-time.Minute).Unix(),
+	})
+	const preservedModel = "glm-5.3"
+	p.CooldownSoftForModel("r1", time.Minute, time.Now().Add(50*time.Minute), preservedModel, "6004 model rate limit")
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	h.refreshBackoffUntil.Store(time.Now().Add(time.Minute).UnixNano())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d want 503 body=%s", rec.Code, rec.Body)
+	}
+	if got := refreshCalls.Load(); got != 0 {
+		t.Fatalf("refresh calls=%d want 0 (gate must block refresh for expired token)", got)
+	}
+	st, _ := p.Status("r1")
+	if st.Disabled {
+		t.Errorf("r1 must not be disabled: %+v", st)
+	}
+	if !st.Cooling || st.CoolKind != "soft_rate" {
+		t.Errorf("r1 should be in soft cooldown: %+v", st)
+	}
+	if st.CoolRemaining < 110 || st.CoolRemaining > 121 {
+		t.Errorf("r1 cool_remaining_sec=%d want ~120", st.CoolRemaining)
+	}
+	found6004 := false
+	for _, rm := range st.RateLimitedModels {
+		if rm.Model == preservedModel {
+			found6004 = true
+		}
+	}
+	if !found6004 {
+		t.Fatalf("model cooldown %q was erased: %+v", preservedModel, st.RateLimitedModels)
+	}
+}
+
+// TestRestrictionGateBackoffDoublingAndCalmReset 11140 连坐闸退避：60s 起、30m 内
+// 再次触发翻倍、封顶 10m；超过 30m 平静期后重置回 60s；域之间互不影响。
+func TestRestrictionGateBackoffDoublingAndCalmReset(t *testing.T) {
+	var g restrictionGate
+	base := time.Now()
+	if g.active("cn", base) {
+		t.Fatal("gate should be inactive initially")
+	}
+	if d := g.trigger("cn", base); d != restrictionBackoffBase {
+		t.Fatalf("first trigger=%s want %s", d, restrictionBackoffBase)
+	}
+	if !g.active("cn", base.Add(30*time.Second)) {
+		t.Fatal("cn gate should be active within backoff window")
+	}
+	if g.active("global", base) {
+		t.Fatal("global gate must not be affected by cn trigger")
+	}
+	if d := g.trigger("cn", base.Add(time.Minute)); d != 2*restrictionBackoffBase {
+		t.Fatalf("second trigger=%s want %s", d, 2*restrictionBackoffBase)
+	}
+	if d := g.trigger("cn", base.Add(2*time.Minute)); d != 4*restrictionBackoffBase {
+		t.Fatalf("third trigger=%s want %s", d, 4*restrictionBackoffBase)
+	}
+	for i := 0; i < 5; i++ {
+		g.trigger("cn", base.Add(time.Duration(3+i)*time.Minute))
+	}
+	if d := g.trigger("cn", base.Add(10*time.Minute)); d != restrictionBackoffMax {
+		t.Fatalf("repeated trigger=%s want cap %s", d, restrictionBackoffMax)
+	}
+	if d := g.trigger("cn", base.Add(41*time.Minute)); d != restrictionBackoffBase {
+		t.Fatalf("trigger after 30m calm window=%s want reset %s", d, restrictionBackoffBase)
+	}
+}
+
+// TestRestrictionGateNoteAndCheckThresholdsAndWindow 校验 noteAndCheck 的三档阈值、
+// 同 UID 不重复计数、60s 滑动窗口过期清理、触发后清空窗口计数以及触发时翻倍。
+func TestRestrictionGateNoteAndCheckThresholdsAndWindow(t *testing.T) {
+	base := time.Now()
+
+	// 小池 healthyBefore<=2：第 1 个不同 UID 即触发。
+	var gSmall restrictionGate
+	if ok, d := gSmall.noteAndCheck("cn", "u1", base, 2); !ok || d != restrictionBackoffBase {
+		t.Fatalf("healthy<=2 first uid: ok=%v d=%s want true/%s", ok, d, restrictionBackoffBase)
+	}
+
+	// 中池 healthyBefore<=4：第 2 个不同 UID 触发；同 UID 重复不重复计数；再次触发翻倍。
+	var gMid restrictionGate
+	if ok, _ := gMid.noteAndCheck("cn", "u1", base, 4); ok {
+		t.Fatal("healthy=4: first uid must not trigger")
+	}
+	if ok, _ := gMid.noteAndCheck("cn", "u1", base.Add(time.Second), 4); ok {
+		t.Fatal("healthy=4: same uid must not double count")
+	}
+	if ok, d := gMid.noteAndCheck("cn", "u2", base.Add(2*time.Second), 4); !ok || d != restrictionBackoffBase {
+		t.Fatalf("healthy=4 second distinct uid: ok=%v d=%s want true/%s", ok, d, restrictionBackoffBase)
+	}
+	// 触发后窗口计数已清空：再来一个 UID 不应立刻再次触发。
+	if ok, _ := gMid.noteAndCheck("cn", "u3", base.Add(3*time.Second), 4); ok {
+		t.Fatal("hits must be cleared after trigger; single uid should not retrigger")
+	}
+	if ok, d := gMid.noteAndCheck("cn", "u4", base.Add(time.Minute), 4); !ok || d != 2*restrictionBackoffBase {
+		t.Fatalf("second trigger within calm window: ok=%v d=%s want true/%s", ok, d, 2*restrictionBackoffBase)
+	}
+
+	// 大池 healthy=30 → threshold=3；60s 窗口外的旧命中被清除。
+	var gBig restrictionGate
+	if ok, _ := gBig.noteAndCheck("cn", "u1", base, 30); ok {
+		t.Fatal("healthy=30: 1st uid must not trigger")
+	}
+	if ok, _ := gBig.noteAndCheck("cn", "u2", base.Add(30*time.Second), 30); ok {
+		t.Fatal("healthy=30: 2nd uid must not trigger")
+	}
+	// base+61s：u1 已超 60s 窗口被清，u2 仍有 31s 有效；u3 加入后窗口内 2 个 < 3。
+	if ok, _ := gBig.noteAndCheck("cn", "u3", base.Add(61*time.Second), 30); ok {
+		t.Fatal("healthy=30: expired u1 must be pruned; 2 in window must not trigger")
+	}
+	if ok, d := gBig.noteAndCheck("cn", "u4", base.Add(62*time.Second), 30); !ok || d != restrictionBackoffBase {
+		t.Fatalf("healthy=30 3rd distinct uid in window: ok=%v d=%s want true/%s", ok, d, restrictionBackoffBase)
+	}
+}
+
+// TestAccountRestrictionCascadeGateStopsRotation 11140 request illegal 连坐闸：
+// 10 个健康号、阈值 max(2,10/10)=2；第 2 个号命中后立即停止换号并返回 503
+// account_restricted_cooldown，后续请求快速失败不再命中上游；只在 cn 域生效。
+func TestAccountRestrictionCascadeGateStopsRotation(t *testing.T) {
+	enableGlobalRealm(t)
+	fastRotation(t)
+	var chatCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		chatCalls.Add(1)
+		if authz == "Bearer at-g" {
+			return 200, sseOK, false
+		}
+		return 400, `{"code":11140,"msg":"request illegal"}`, false
+	})
+	auths := make([]*auth.Auth, 0, 11)
+	for i := 0; i < 10; i++ {
+		auths = append(auths, &auth.Auth{UID: fmt.Sprintf("u%02d", i), AccessToken: fmt.Sprintf("at%d", i), ExpiresAt: 9999999999})
+	}
+	auths = append(auths, &auth.Auth{UID: "g1", AccessToken: "at-g", ExpiresAt: 9999999999, Domain: "workbuddy.ai"})
+	p := testPoolWith(auths...)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	reqBody := `{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d want 503 body=%s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "account_restricted_cooldown") {
+		t.Errorf("body=%s want code account_restricted_cooldown", rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "触发上游账号风控连坐保护") {
+		t.Errorf("body=%s want cascade-guard message", rec.Body)
+	}
+	if got := chatCalls.Load(); got != 2 {
+		t.Fatalf("chat calls=%d want 2 (threshold = max(2, 10/10))", got)
+	}
+	if got := p.HealthyCountForRealm("cn"); got != 8 {
+		t.Errorf("healthy cn accounts=%d want 8 (two restricted accounts disabled)", got)
+	}
+	if !h.restrict.active("cn", time.Now()) {
+		t.Fatal("cn restriction gate should be active after threshold hit")
+	}
+	if h.restrict.active("global", time.Now()) {
+		t.Fatal("global restriction gate must not be affected")
+	}
+
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
+	if rec2.Code != http.StatusServiceUnavailable || !strings.Contains(rec2.Body.String(), "account_restricted_cooldown") {
+		t.Fatalf("fast-fail code=%d body=%s want 503 account_restricted_cooldown", rec2.Code, rec2.Body)
+	}
+	if got := chatCalls.Load(); got != 2 {
+		t.Fatalf("chat calls after fast-fail=%d want 2 (no upstream call)", got)
+	}
+
+	// 另一域不受 cn 连坐闸影响：显式 global: 前缀照常路由并成功。
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"global:glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("global explicit prefix code=%d body=%s (must not be blocked by cn gate)", rec3.Code, rec3.Body)
+	}
+	if got := chatCalls.Load(); got != 3 {
+		t.Fatalf("chat calls after global request=%d want 3", got)
+	}
+}
+
+// TestAccountRestrictionGateAccumulatesAcrossRequests 60s 窗口内不同 UID 跨请求累计：
+// 6 个健康号阈值 max(2, 6/10)=2；MaxRotate=1 让每个请求只撞 1 个 11140 号就结束，
+// 第 2 个不同 UID 在窗口内累计达到 2 时触发连坐闸并返回 503。
+func TestAccountRestrictionGateAccumulatesAcrossRequests(t *testing.T) {
+	fastRotation(t)
+	var chatCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		chatCalls.Add(1)
+		return 400, `{"code":11140,"msg":"request illegal"}`, false
+	})
+	auths := make([]*auth.Auth, 6)
+	for i := range auths {
+		auths[i] = &auth.Auth{UID: fmt.Sprintf("u%02d", i), AccessToken: fmt.Sprintf("at%d", i), ExpiresAt: 9999999999}
+	}
+	p := testPoolWith(auths...)
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1})
+	reqBody := `{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`
+
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
+	if rec1.Code != http.StatusServiceUnavailable || strings.Contains(rec1.Body.String(), "account_restricted_cooldown") {
+		t.Fatalf("first request code=%d body=%s (want generic 503, only 1 uid hit < threshold 2)", rec1.Code, rec1.Body)
+	}
+	if got := chatCalls.Load(); got != 1 {
+		t.Fatalf("first request chat calls=%d want 1", got)
+	}
+	if h.restrict.active("cn", time.Now()) {
+		t.Fatal("gate must not trigger after only 1 distinct uid")
+	}
+
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
+	if rec2.Code != http.StatusServiceUnavailable || !strings.Contains(rec2.Body.String(), "account_restricted_cooldown") {
+		t.Fatalf("second request code=%d body=%s (2nd distinct uid in 60s window must trigger gate)", rec2.Code, rec2.Body)
+	}
+	if got := chatCalls.Load(); got != 2 {
+		t.Fatalf("second request chat calls=%d want 2 (first account disabled, second hit triggers)", got)
+	}
+	if !h.restrict.active("cn", time.Now()) {
+		t.Fatal("gate should be active after 2 distinct uids accumulated across requests")
+	}
+}
+
+// TestAccountRestrictionGateSmallPoolStopsAfterFirstUID 小池保护：2 个号的池
+// （healthy<=2 阈值=1），第 1 个号返回 11140 request illegal 后立刻触发连坐闸
+// 返回 503，第 2 个号不被调用 chat、也不被 Disable。
+func TestAccountRestrictionGateSmallPoolStopsAfterFirstUID(t *testing.T) {
+	fastRotation(t)
+	var chatCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		chatCalls.Add(1)
+		return 400, `{"code":11140,"msg":"request illegal"}`, false
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "u2", AccessToken: "at-u2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "account_restricted_cooldown") {
+		t.Fatalf("code=%d body=%s want 503 account_restricted_cooldown", rec.Code, rec.Body)
+	}
+	if got := chatCalls.Load(); got != 1 {
+		t.Fatalf("small pool chat calls=%d want 1 (2nd account must not be tried)", got)
+	}
+	if !h.restrict.active("cn", time.Now()) {
+		t.Fatal("cn gate should be active immediately on small pool (<=2 healthy)")
+	}
+	disabled := 0
+	for _, st := range p.List() {
+		if st.Disabled {
+			disabled++
+		}
+	}
+	if disabled != 1 {
+		t.Fatalf("disabled accounts=%d want 1 (only the hit account; 2nd must stay intact)", disabled)
+	}
+	if got := p.HealthyCountForRealm("cn"); got != 1 {
+		t.Errorf("healthy cn accounts=%d want 1", got)
+	}
+}
+
+// TestAccountRestrictionGateUsesAccountRealmOnCrossDomainPick crossRealm 选中 global
+// 号时 11140 必须记到 global 闸：global 仅 1 个号按小池阈值立即触发；cn 闸保持
+// 未激活且 cn 号不被禁用（不被误记账/误禁用）。
+func TestAccountRestrictionGateUsesAccountRealmOnCrossDomainPick(t *testing.T) {
+	enableGlobalRealm(t)
+	fastRotation(t)
+	var cnCalls, glCalls, gl2Calls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		switch authz {
+		case "Bearer at-gl":
+			glCalls.Add(1)
+			return 400, `{"code":11140,"msg":"request illegal"}`, false
+		case "Bearer at-gl2":
+			gl2Calls.Add(1)
+			return 200, sseOK, false
+		default:
+			cnCalls.Add(1)
+			return 200, sseOK, false
+		}
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "cn1", AccessToken: "at-cn", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "g1", AccessToken: "at-gl", ExpiresAt: 9999999999, Domain: "workbuddy.ai"},
+		&auth.Auth{UID: "g2", AccessToken: "at-gl2", ExpiresAt: 9999999999, Domain: "workbuddy.ai"},
+	)
+	p.SetCredits("g1", 2000, 0) // 确定性先选 g1（返回 11140 触发 global 闸）
+	const model = "glm-5.2"
+	// cn 号对该模型不可服务（6004），global 号可服务 → crossRealm 选到 global 号。
+	p.CooldownSoftForModel("cn1", time.Minute, time.Now().Add(50*time.Minute), model, "6004 model rate limit")
+	p.SetCrossDomainFallback(true)
+	if p.ServableForModelRealm(model, "cn") != 0 || p.ServableForModelRealm(model, "global") != 2 {
+		t.Fatalf("setup servable cn=%d global=%d", p.ServableForModelRealm(model, "cn"), p.ServableForModelRealm(model, "global"))
+	}
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	reqBody := `{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "account_restricted_cooldown") {
+		t.Fatalf("code=%d body=%s want 503 account_restricted_cooldown", rec.Code, rec.Body)
+	}
+	if glCalls.Load() != 1 || gl2Calls.Load() != 0 || cnCalls.Load() != 0 {
+		t.Fatalf("first request calls cn=%d g1=%d g2=%d want 0/1/0", cnCalls.Load(), glCalls.Load(), gl2Calls.Load())
+	}
+	if !h.restrict.active("global", time.Now()) {
+		t.Fatal("global restriction gate should be active (11140 recorded on account realm)")
+	}
+	if h.restrict.active("cn", time.Now()) {
+		t.Fatal("cn restriction gate must stay inactive (hit account was global)")
+	}
+	if st, ok := p.Status("cn1"); !ok || st.Disabled {
+		t.Fatalf("cn1 must not be disabled: ok=%v st=%+v", ok, st)
+	}
+	if st, ok := p.Status("g1"); !ok || !st.Disabled {
+		t.Fatalf("g1 should be disabled after 11140: ok=%v st=%+v", ok, st)
+	}
+
+	// crossRealm 绕过防护：global 闸已激活时，裸名请求（curRealm=cn）crossRealm 选中
+	// 仍健康的 g2 → 选后按 acct.Realm()=global 查闸命中，释放租约并 503，不打上游、
+	// 不罚 g2。
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
+	if rec2.Code != http.StatusServiceUnavailable || !strings.Contains(rec2.Body.String(), "account_restricted_cooldown") {
+		t.Fatalf("second request code=%d body=%s want 503 account_restricted_cooldown", rec2.Code, rec2.Body)
+	}
+	if gl2Calls.Load() != 0 || cnCalls.Load() != 0 {
+		t.Fatalf("second request calls cn=%d g2=%d want 0/0 (post-select gate must block before upstream)", cnCalls.Load(), gl2Calls.Load())
+	}
+	if st, ok := p.Status("g2"); !ok || st.Disabled || st.InFlight != 0 {
+		t.Fatalf("g2 must remain healthy with lease released: ok=%v st=%+v", ok, st)
+	}
+}
+
+// TestAccountRestrictionPostSelectGatePreservesSticky 选后查闸命中只释放租约
+// （releaseHeld），不调 fail：无辜健康号的会话粘性绑定必须保留、不被 Unbind。
+func TestAccountRestrictionPostSelectGatePreservesSticky(t *testing.T) {
+	enableGlobalRealm(t)
+	fastRotation(t)
+	var chatCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		chatCalls.Add(1)
+		return 200, sseOK, false
+	})
+	const model = "glm-5.2"
+	p := testPoolWith(
+		&auth.Auth{UID: "cn1", AccessToken: "at-cn", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "g2", AccessToken: "at-g2", ExpiresAt: 9999999999, Domain: "workbuddy.ai"},
+	)
+	// cn1 对该模型不可服务（6004），裸名请求靠粘性选中 global g2（crossRealm 允许跨域粘性）。
+	p.CooldownSoftForModel("cn1", time.Minute, time.Now().Add(50*time.Minute), model, "6004 model rate limit")
+	p.SetCrossDomainFallback(true)
+	st := newBindStore()
+	sess := session.New(session.Config{TTL: time.Minute, Store: st, Available: p.AvailableUIDs})
+	const sessKey = "conv-sticky"
+	sess.Bind(sessKey, "g2")
+	h := NewHandler(Config{Pool: p, Upstream: up, Session: sess})
+	// global 域连坐退避激活（不 Disable g2）。
+	h.restrict.trigger("global", time.Now())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}],"metadata":{"conversation_id":"conv-sticky"}}`)))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "account_restricted_cooldown") {
+		t.Fatalf("code=%d body=%s want 503 account_restricted_cooldown", rec.Code, rec.Body)
+	}
+	if got := chatCalls.Load(); got != 0 {
+		t.Fatalf("chat calls=%d want 0 (post-select gate must block before upstream)", got)
+	}
+	if g2, ok := p.Status("g2"); !ok || g2.Disabled || g2.InFlight != 0 {
+		t.Fatalf("g2 must stay healthy with lease released: ok=%v st=%+v", ok, g2)
+	}
+	if uid, ok := st.lastUID(sessKey); !ok || uid != "g2" {
+		t.Fatalf("sticky binding must be preserved: uid=%s ok=%v binds=%v", uid, ok, st.LoadBinds())
+	}
+	if st.delCnt != 0 {
+		t.Fatalf("sticky binding must not be unbound: delCnt=%d", st.delCnt)
+	}
+	if uid, ok := sess.LookupForModel(sessKey, model); !ok || uid != "g2" {
+		t.Fatalf("session lookup after gate rejection=%s ok=%v want g2", uid, ok)
+	}
+}
+
+// TestAccountFaultNotRestrictedDoesNotTriggerCascadeGate 14017 与模型级 11140 限流
+// 不属于账号 11140 request illegal，不能触发连坐闸。
+func TestAccountFaultNotRestrictedDoesNotTriggerCascadeGate(t *testing.T) {
+	fastRotation(t)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"14017 trial not activated", `{"code":14017,"msg":"The trial version is not yet activated"}`},
+		{"11140 model rate-limiting", `{"code":11140,"msg":"The model provider is rate-limiting requests."}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var chatCalls atomic.Int32
+			up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+				chatCalls.Add(1)
+				return 400, tc.body, false
+			})
+			auths := make([]*auth.Auth, 10)
+			for i := range auths {
+				auths[i] = &auth.Auth{UID: fmt.Sprintf("u%02d", i), AccessToken: fmt.Sprintf("at%d", i), ExpiresAt: 9999999999}
+			}
+			p := testPoolWith(auths...)
+			h := NewHandler(Config{Pool: p, Upstream: up})
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+				strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+			if rec.Code == http.StatusServiceUnavailable && strings.Contains(rec.Body.String(), "account_restricted_cooldown") {
+				t.Fatalf("non-11140-restriction must not trigger cascade gate: code=%d body=%s", rec.Code, rec.Body)
+			}
+			if got := chatCalls.Load(); got != 3 {
+				t.Fatalf("chat calls=%d want 3 (MaxRotate; no cascade stop)", got)
+			}
+			if h.restrict.active("cn", time.Now()) {
+				t.Fatal("cn restriction gate must remain inactive")
+			}
+		})
+	}
+}
+
+// TestSelfHealModelBlockThrottleOnlyAfterCleared cleared==0（全 6004 空扫）不写
+// 5m 节流时间戳：随后出现的真 11102 不被节流挡住；cleared>0 后才进入 5m 节流。
+func TestSelfHealModelBlockThrottleOnlyAfterCleared(t *testing.T) {
+	const model = "glm-5.2"
+	p := testPoolWith(
+		&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "u3", AccessToken: "at3", ExpiresAt: 9999999999},
+	)
+	p.CooldownSoftForModel("u1", time.Hour, time.Now().Add(time.Hour), model, "6004 model rate limit")
+	p.CooldownSoftForModel("u2", time.Hour, time.Now().Add(time.Hour), model, "6004 model rate limit")
+	h := NewHandler(Config{Pool: p})
+	now := time.Now()
+	key := "cn\x00" + model
+
+	cleared, attempted := h.maybeSelfHealModelBlock("cn", model, nil, now)
+	if cleared != 0 || !attempted {
+		t.Fatalf("all-6004 first call: cleared=%d attempted=%v want 0/true", cleared, attempted)
+	}
+	h.selfHealMu.Lock()
+	_, recorded := h.lastSelfHeal[key]
+	h.selfHealMu.Unlock()
+	if recorded {
+		t.Fatal("cleared=0 must not record 5m throttle timestamp")
+	}
+
+	// 10s 后出现真 11102：不应被节流挡住，必须清理成功并记录节流时间戳。
+	p.BlockModelBackoff("u3", model, upstream.ModelBlockReason)
+	cleared, attempted = h.maybeSelfHealModelBlock("cn", model, nil, now.Add(10*time.Second))
+	if cleared != 1 || !attempted {
+		t.Fatalf("after plant 11102: cleared=%d attempted=%v want 1/true", cleared, attempted)
+	}
+	if got := p.ServableForModelRealm(model, "cn"); got != 1 {
+		t.Fatalf("after self-heal servable=%d want 1 (u3 11102 cleared, u1/u2 still 6004)", got)
+	}
+	h.selfHealMu.Lock()
+	last, ok := h.lastSelfHeal[key]
+	h.selfHealMu.Unlock()
+	if !ok || !last.Equal(now.Add(10*time.Second)) {
+		t.Fatalf("cleared>0 must record throttle timestamp: ok=%v last=%v", ok, last)
+	}
+
+	// 真正清掉后 5m 内再次出现 11102：节流生效，不重复清理。
+	p.BlockModelBackoff("u3", model, upstream.ModelBlockReason)
+	cleared, attempted = h.maybeSelfHealModelBlock("cn", model, nil, now.Add(20*time.Second))
+	if cleared != 0 || attempted {
+		t.Fatalf("throttled call: cleared=%d attempted=%v want 0/false", cleared, attempted)
+	}
+	if st := p.ModelBlockedForRealm(model, "cn"); !st.Blocked || st.Count != 3 {
+		t.Fatalf("throttled self-heal must leave all model-blocked: %+v", st)
+	}
+}
+
+// TestSelfHealModelBlockExcludesTriedAccounts exclude（本请求 tried）内的号即使带
+// 11102 也保留：清掉它既会被 tried 挡住无法重选、又消耗 5m 节流；只清不在 exclude
+// 中的号，保证清掉的 11102 能立刻被本请求重选到。
+func TestSelfHealModelBlockExcludesTriedAccounts(t *testing.T) {
+	const model = "glm-5.2"
+	p := testPoolWith(
+		&auth.Auth{UID: "A", AccessToken: "atA", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "B", AccessToken: "atB", ExpiresAt: 9999999999},
+	)
+	p.BlockModelBackoff("A", model, upstream.ModelBlockReason)
+	p.BlockModelBackoff("B", model, upstream.ModelBlockReason)
+	h := NewHandler(Config{Pool: p})
+
+	cleared, attempted := h.maybeSelfHealModelBlock("cn", model, map[string]bool{"A": true}, time.Now())
+	if cleared != 1 || !attempted {
+		t.Fatalf("cleared=%d attempted=%v want 1/true (only B must be cleared)", cleared, attempted)
+	}
+	// B 解封后可被选出（A 仍在 tried 中被跳过）；若 A 也被清掉则会多选到 A。
+	if acct := p.PickExcludingForRealm(map[string]bool{"A": true}, model, "cn"); acct == nil || acct.UID != "B" {
+		t.Fatalf("pick with A excluded should return B, got %+v", acct)
+	}
+	// A 仍在 exclude 中，11102 必须保留：排除 B 后选不到任何可服务号。
+	if acct := p.PickExcludingForRealm(map[string]bool{"B": true}, model, "cn"); acct != nil {
+		t.Fatalf("A must stay 11102-blocked, got %s", acct.UID)
+	}
+	view := p.ModelLockView()
+	if len(view) != 1 || view[0].Locked != 1 || view[0].Servable != 1 {
+		t.Fatalf("model lock view=%+v want locked=1 servable=1 (A remains locked, B cleared)", view)
+	}
+}
+
+// TestModelBlockedAllAccountsTriggersThrottledSelfHeal 11102 全池无可用时的自愈：
+// 清掉 11102 负缓存后重选成功，6004 冷却保留；5m 内第二次全 11102 不再重复清理。
+func TestModelBlockedAllAccountsTriggersThrottledSelfHeal(t *testing.T) {
+	fastRotation(t)
+	var chatCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		chatCalls.Add(1)
+		return 200, sseOK, false
+	})
+	const model = "glm-5.2"
+	p := testPoolWith(
+		&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "u2", AccessToken: "at-u2", ExpiresAt: 9999999999},
+	)
+	p.BlockModelBackoff("u1", model, upstream.ModelBlockReason)
+	p.CooldownSoftForModel("u2", time.Hour, time.Now().Add(time.Hour), model, "6004 model rate limit")
+	if got := p.ServableForModelRealm(model, "cn"); got != 0 {
+		t.Fatalf("setup: servable=%d want 0", got)
+	}
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	post := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+		return rec
+	}
+
+	rec := post()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first request code=%d body=%s (self-heal must clear 11102 and retry)", rec.Code, rec.Body)
+	}
+	if got := chatCalls.Load(); got != 1 {
+		t.Fatalf("chat calls=%d want 1", got)
+	}
+	key := "cn\x00" + model
+	h.selfHealMu.Lock()
+	last, ok := h.lastSelfHeal[key]
+	h.selfHealMu.Unlock()
+	if !ok || time.Since(last) > time.Minute {
+		t.Fatalf("self-heal throttle record missing/stale: ok=%v last=%v", ok, last)
+	}
+	if got := p.ServableForModelRealm(model, "cn"); got != 1 {
+		t.Fatalf("after self-heal servable=%d want 1 (only 11102 cleared)", got)
+	}
+	u2, ok := p.Status("u2")
+	if !ok {
+		t.Fatal("u2 missing")
+	}
+	found6004 := false
+	for _, rm := range u2.RateLimitedModels {
+		if rm.Model == model && rm.Kind == "rate_limit" {
+			found6004 = true
+		}
+	}
+	if !found6004 {
+		t.Fatalf("6004 model cooldown was cleared by self-heal: %+v", u2.RateLimitedModels)
+	}
+
+	// 5m 内再次全 11102：节流生效，不重复清理，直接回原 model_unavailable。
+	p.BlockModelBackoff("u1", model, upstream.ModelBlockReason)
+	if got := p.ServableForModelRealm(model, "cn"); got != 0 {
+		t.Fatalf("re-block setup: servable=%d want 0", got)
+	}
+	rec2 := post()
+	if rec2.Code != http.StatusBadRequest || !strings.Contains(rec2.Body.String(), "model_unavailable") {
+		t.Fatalf("second request code=%d body=%s (throttle must leave model_unavailable)", rec2.Code, rec2.Body)
+	}
+	if got := chatCalls.Load(); got != 1 {
+		t.Errorf("chat calls=%d want 1 (throttled request must not hit upstream)", got)
+	}
+	h.selfHealMu.Lock()
+	last2 := h.lastSelfHeal[key]
+	h.selfHealMu.Unlock()
+	if !last2.Equal(last) {
+		t.Errorf("self-heal throttle timestamp changed within 5m: %v -> %v", last, last2)
+	}
+	if got := p.ServableForModelRealm(model, "cn"); got != 0 {
+		t.Errorf("throttled self-heal must not clear 11102: servable=%d", got)
+	}
+}
+
+// TestModelBlockedSelfHeal11158FreshAndRealmIsolation 11102 自愈精修：
+//   - 本请求先命中 11158 权限拒绝不抑制 11102 自愈（freshModelBlock 只认 11102）；
+//   - 自愈只清指定 realm 的 11102（cn 自愈不碰 global 的 11102，也不清刚写入的 11158）；
+//   - tried 保留：已被 11158 挡下的号不会因自愈被重新调用。
+func TestModelBlockedSelfHeal11158FreshAndRealmIsolation(t *testing.T) {
+	enableGlobalRealm(t)
+	fastRotation(t)
+	var aCalls, bCalls, gCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		switch authz {
+		case "Bearer at-a1":
+			aCalls.Add(1)
+			return 400, `{"code":11158,"msg":"model [glm-5.2] is not allowed for user type [personal_free_user]"}`, false
+		case "Bearer at-b1":
+			bCalls.Add(1)
+			return 200, sseOK, false
+		default:
+			gCalls.Add(1)
+			return 200, sseOK, false
+		}
+	})
+	const model = "glm-5.2"
+	p := testPoolWith(
+		&auth.Auth{UID: "a1", AccessToken: "at-a1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "b1", AccessToken: "at-b1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "g1", AccessToken: "at-g1", ExpiresAt: 9999999999, Domain: "workbuddy.ai"},
+	)
+	p.SetCredits("a1", 2000, 0)                                 // 确定性先选 a1（11158）
+	p.BlockModelBackoff("b1", model, upstream.ModelBlockReason) // 陈旧 11102
+	p.BlockModelBackoff("g1", model, upstream.ModelBlockReason) // 另一域陈旧 11102
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"cn:glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s want 200 after 11102 self-heal", rec.Code, rec.Body)
+	}
+	if aCalls.Load() != 1 || bCalls.Load() != 1 || gCalls.Load() != 0 {
+		t.Fatalf("chat calls a=%d b=%d g=%d want a=1 b=1 g=0", aCalls.Load(), bCalls.Load(), gCalls.Load())
+	}
+	if st := p.ModelBlockedForRealm(model, "cn"); st.Blocked {
+		t.Errorf("cn 11102 should be cleared by self-heal: %+v", st)
+	}
+	if st := p.ModelBlockedForRealm(model, "global"); !st.Blocked || st.Count != 1 {
+		t.Fatalf("global 11102 must remain after cn-only self-heal: %+v", st)
+	}
+	// 刚写入的 11158 也保留（SelfHealModelBlocks 只清 11102）。
+	a1, ok := p.Status("a1")
+	if !ok {
+		t.Fatal("a1 missing")
+	}
+	found11158 := false
+	for _, rm := range a1.RateLimitedModels {
+		if rm.Model == model && strings.HasPrefix(rm.Reason, "11158") {
+			found11158 = true
+		}
+	}
+	if !found11158 {
+		t.Fatalf("fresh 11158 cooldown should not be cleared by 11102 self-heal: %+v", a1.RateLimitedModels)
+	}
+}
+
+// TestChatPayloadTooLargeReturns413 显式配置 MaxPayloadBytes 时，入站请求体
+// 超限 → 413 request_too_large，且零上游调用。
+func TestChatPayloadTooLargeReturns413(t *testing.T) {
+	var chatCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		chatCalls.Add(1)
+		return 200, sseOK, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	const limit = 1024
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxPayloadBytes: limit})
+	body := `{"model":"glm-5.2","messages":[],"pad":"` + strings.Repeat("a", limit+100) + `"}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("code=%d want 413 body=%s", rec.Code, rec.Body)
+	}
+	var got struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("response not json: %v body=%s", err, rec.Body)
+	}
+	if got.Error.Code != "request_too_large" {
+		t.Errorf("error.code=%q want request_too_large", got.Error.Code)
+	}
+	if got.Error.Type != "invalid_request_error" {
+		t.Errorf("error.type=%q want invalid_request_error", got.Error.Type)
+	}
+	wantMsg := fmt.Sprintf("request body exceeds maximum allowed size of %d bytes", limit)
+	if got.Error.Message != wantMsg {
+		t.Errorf("error.message=%q want %q", got.Error.Message, wantMsg)
+	}
+	if got := chatCalls.Load(); got != 0 {
+		t.Errorf("chat calls=%d want 0 (413 must not reach upstream)", got)
+	}
+}
+
+// TestChatPayloadDefaultNoGatewayLimit MaxPayloadBytes 为 0（默认）时网关不设
+// 请求体上限：>1MB 的大 body 照常走到上游 fake server，不被 413 误拦。
+func TestChatPayloadDefaultNoGatewayLimit(t *testing.T) {
+	var chatCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		chatCalls.Add(1)
+		return 200, sseOK, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up}) // MaxPayloadBytes=0：不设限
+	body := `{"model":"glm-5.2","messages":[],"pad":"` + strings.Repeat("a", 2<<20) + `"}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d want 200 (default must not enforce gateway limit) body=%.200s", rec.Code, rec.Body)
+	}
+	if got := chatCalls.Load(); got != 1 {
+		t.Errorf("chat calls=%d want 1", got)
+	}
+}
+
+// TestSelfHealNotConsumedByEmptyScanAllowsRealmFallbackSelfHeal 11102 自愈名额
+// 不得被 cleared==0 空扫提前消耗：请求先在 cn 因全 6004 选不出号（空扫，不写节流），
+// 跨域回退到 global 后，global 健康号带请求前就存在的陈旧 11102 负缓存，仍必须在
+// 同一请求内触发自愈清理并重选成功返回 200（旧实现 selfHealed 被空扫置 true →
+// global 自愈被跳过，最终 400 model_unavailable）。
+func TestSelfHealNotConsumedByEmptyScanAllowsRealmFallbackSelfHeal(t *testing.T) {
+	enableGlobalRealm(t)
+	fastRotation(t)
+	calls := map[string]int{}
+	up := realmFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls[authz]++
+		return 200, sseOK, false
+	})
+	const model = "glm-5.2"
+	p := testPoolWith(
+		cnAcct("cn1", "at-cn1"),
+		globalAcct("g1", "at-g1"),
+	)
+	// cn：健康号但全部处于 6004 模型级冷却 → 选不出号且自愈空扫（cleared=0，不写节流）。
+	p.CooldownSoftForModel("cn1", time.Hour, time.Now().Add(time.Hour), model, "6004 model rate limit")
+	// global：健康号但请求开始前就带陈旧 11102 负缓存 → ServableForModelRealm==0。
+	p.BlockModelBackoff("g1", model, upstream.ModelBlockReason)
+	if got := p.ServableForModelRealm(model, "cn"); got != 0 {
+		t.Fatalf("setup cn servable=%d want 0", got)
+	}
+	if got := p.ServableForModelRealm(model, "global"); got != 0 {
+		t.Fatalf("setup global servable=%d want 0", got)
+	}
+	h := NewHandler(Config{
+		Pool: p, Upstream: up,
+		RealmFallbackCnToGlobal: true, GlobalEnabled: true,
+		SoftCooldown: time.Minute,
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"cn:glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s（cleared=0 空扫不得消耗自愈名额；global 陈旧 11102 应自愈并重选成功）", rec.Code, rec.Body)
+	}
+	if calls["Bearer at-g1"] != 1 || calls["Bearer at-cn1"] != 0 {
+		t.Fatalf("upstream calls=%v want g1=1 cn1=0", calls)
+	}
+	if got := p.ServableForModelRealm(model, "global"); got != 1 {
+		t.Errorf("global stale 11102 should be cleared by self-heal: servable=%d want 1", got)
+	}
+	if got := p.ServableForModelRealm(model, "cn"); got != 0 {
+		t.Errorf("cn 6004 model cooldown must remain: servable=%d want 0", got)
+	}
+	cn1, ok := p.Status("cn1")
+	if !ok {
+		t.Fatal("cn1 missing")
+	}
+	found6004 := false
+	for _, rm := range cn1.RateLimitedModels {
+		if rm.Model == model && rm.Kind == "rate_limit" {
+			found6004 = true
+		}
+	}
+	if !found6004 {
+		t.Fatalf("cn1 6004 model cooldown was erased: %+v", cn1.RateLimitedModels)
+	}
+	h.selfHealMu.Lock()
+	_, cnRecorded := h.lastSelfHeal["cn\x00"+model]
+	_, globalRecorded := h.lastSelfHeal["global\x00"+model]
+	h.selfHealMu.Unlock()
+	if cnRecorded {
+		t.Errorf("cn empty scan (cleared=0) must not record self-heal throttle")
+	}
+	if !globalRecorded {
+		t.Errorf("global self-heal (cleared>0) should record throttle timestamp")
+	}
+}
+
+// TestStreamErrorFrame11140DisablesAccount 上游 200 SSE 首帧即 error 帧
+// {"error":{"code":11140,"message":"request illegal"}}：errFrame 观察者拿到的是
+// 完整错误 JSON 原文，handler 以此作为 applyErrorPolicy 的 body——FrameKind 识别
+// ErrAccountFault、IsAccountRestricted（code+文案双条件）命中后该号被池层硬禁用。
+// 流内控制流不变：帧已透传给客户端（HTTP 200），不换号重发。
+func TestStreamErrorFrame11140DisablesAccount(t *testing.T) {
+	const errFrame = `{"error":{"code":11140,"message":"request illegal"}}`
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return 200, "data: " + errFrame + "\n\ndata: [DONE]\n\n", true
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	// 流已开：HTTP 头为 200，error 帧原样透传（现有流式行为，不换号重发）。
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d want 200 (SSE 已开流) body=%s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"code":11140`) {
+		t.Errorf("error frame should be passed through to client: %s", rec.Body)
+	}
+	st, ok := p.Status("u1")
+	if !ok {
+		t.Fatal("u1 missing")
+	}
+	if !st.Disabled {
+		t.Fatalf("11140 request illegal error frame must disable account: %+v", st)
+	}
+	if !strings.Contains(st.DisabledReason, "11140") {
+		t.Errorf("disabled reason=%q should reference 11140 restriction", st.DisabledReason)
+	}
+}
+
+// TestStreamNoteLatencyUsesPerAttemptStart 回归：流式成功的 NoteLatency 以「本次
+// 上游尝试起点」计 TTFB，而非整个请求入口 st.start——前一个号慢失败/换号退避的
+// 耗时不能算到最终成功号头上冤枉慢号。端到端 TTFB 日志口径不在此测试范围。
+func TestStreamNoteLatencyUsesPerAttemptStart(t *testing.T) {
+	fastRotation(t)
+	var slowCalls, fastCalls atomic.Int32
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		if strings.Contains(authz, "at-fast") {
+			fastCalls.Add(1)
+			// 保留 ~15ms 真实耗时：noteLatency 按毫秒取整，0ms 会被忽略。
+			time.Sleep(15 * time.Millisecond)
+			return 200, sseOK, true
+		}
+		slowCalls.Add(1)
+		time.Sleep(200 * time.Millisecond)
+		return 402, `{"code":1,"msg":"余额不足"}`, false
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "slow", AccessToken: "at-slow", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "fast", AccessToken: "at-fast", ExpiresAt: 9999999999},
+	)
+	p.SetCredits("slow", 2000, 0) // 确定性源 r=0 → 先选 slow
+	p.SetLatencyAware(true)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if slowCalls.Load() != 1 || fastCalls.Load() != 1 {
+		t.Fatalf("calls slow=%d fast=%d want 1/1", slowCalls.Load(), fastCalls.Load())
+	}
+	var fastLatency, slowLatency float64
+	var fastFound, slowFound bool
+	for _, s := range p.List() {
+		switch s.UID {
+		case "fast":
+			fastLatency, fastFound = s.LatencyEwmaMs, true
+		case "slow":
+			slowLatency, slowFound = s.LatencyEwmaMs, true
+		}
+	}
+	if !fastFound || !slowFound {
+		t.Fatalf("List() missing accounts: fast=%v slow=%v", fastFound, slowFound)
+	}
+	// 旧口径（st.start 整请求入口）会把 slow 的 200ms 慢失败算进 fast 的延迟，EWMA
+	// 必 >200ms；正确口径只剩 fast 自身 ~15ms，阈值留足 CI 抖动余量。
+	if fastLatency <= 0 || fastLatency >= 120 {
+		t.Fatalf("fast LatencyEwmaMs=%.1f want (0,120) — must exclude previous slow attempt time", fastLatency)
+	}
+	if slowLatency != 0 {
+		t.Errorf("failed slow account must not get latency sample: LatencyEwmaMs=%v", slowLatency)
 	}
 }

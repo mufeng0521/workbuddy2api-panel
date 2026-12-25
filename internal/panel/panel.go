@@ -13,12 +13,15 @@ package panel
 import (
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -94,6 +97,10 @@ type Panel struct {
 	// 任务中心执行队列（taskcenter.go）。
 	queueOnce sync.Once
 	q         *queueState
+
+	// keepaliveStarted 手动「立即保活」防连点：面板按钮连点只在后台起一个
+	// RunKeepaliveNow 协程，完成后复位；调度器侧另有 keepaliveMu 防与定时轮叠加。
+	keepaliveStarted atomic.Bool
 }
 
 // tryLockAccount 尝试锁定账号的任务执行；已在执行返回 false。
@@ -208,14 +215,111 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // withAuth 与 server 包同口径的 Bearer 鉴权（经 httpauth 常量时间比较）；
 // api_key 为空时放行。密钥经 livecfg 快照读取：面板里改了 api_key，下一个请求
 // 即用新值（无需重启）。
+//
+// 鉴权前先过跨站写闸：api_key 为空（本机/私网部署）时它是唯一防线，拦住浏览器
+// 跨站表单/fetch 静默 POST 改配置、删号等写接口；合法脚本请求不受影响。
 func (p *Panel) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if crossSiteWriteRejected(r) {
+			// 不记 Authorization header：日志可能被转发/落盘，密钥不能入日志。
+			log.Printf("WARN: panel: cross-site write rejected method=%s path=%s origin=%q sec-fetch-site=%q",
+				r.Method, r.URL.Path, r.Header.Get("Origin"), r.Header.Get("Sec-Fetch-Site"))
+			writeErr(w, http.StatusForbidden, "cross_site_write_rejected")
+			return
+		}
 		if !httpauth.VerifyBearer(r, p.apiKey()) {
 			writeErr(w, http.StatusUnauthorized, "invalid_api_key")
 			return
 		}
 		next(w, r)
 	}
+}
+
+// crossSiteWriteRejected 跨站写闸：仅检查写方法（GET/HEAD/OPTIONS 之外），真值表：
+//   - Sec-Fetch-Site: cross-site（浏览器明确标注跨站）→ 拒绝；
+//   - Origin 非空 → 解析其 host/port 与候选后端 Host（r.Host，以及反代传的
+//     X-Forwarded-Host 第一段）比对，命中任一即放行，否则拒绝（same-site 兄弟子域
+//     也走这一关，不因 same-site 直接放行）；
+//   - Origin 为空且非 cross-site（同源浏览器请求，或 curl/脚本/API 客户端）→ 放行：
+//     脚本不携带 Origin/Sec-Fetch-Site，不是 CSRF 向量；带 key 时另有 Bearer 鉴权保护。
+//
+// 反代场景：浏览器 Origin 常省略默认端口（https 无 :443 / http 无 :80），后端 r.Host
+// 可能是 host:443、去端口的 $host、或外部映射端口经 X-Forwarded-Host 透传；比对时
+// 按 Origin scheme 补全默认端口并允许候选 Host 不带端口（见 originMatchesHost）。
+func crossSiteWriteRejected(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return true
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return true // Origin 不可解析（含 "null"）：无法确认同源，按跨站拒绝
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return true
+	}
+	oHost := strings.ToLower(u.Hostname())
+	if oHost == "" {
+		return true
+	}
+	oPort := u.Port()
+	if oPort == "" {
+		if scheme == "https" {
+			oPort = "443"
+		} else {
+			oPort = "80"
+		}
+	}
+	hosts := []string{r.Host}
+	if xfh := r.Header.Get("X-Forwarded-Host"); xfh != "" {
+		// 多级反代常用逗号分隔，取最靠近客户端的首段；不信任 Forwarded 头。
+		if first := strings.TrimSpace(strings.Split(xfh, ",")[0]); first != "" {
+			hosts = append(hosts, first)
+		}
+	}
+	for _, h := range hosts {
+		if originMatchesHost(oHost, oPort, h) {
+			return false
+		}
+	}
+	return true
+}
+
+// originMatchesHost 报告 Origin 的规范化 (oHost, oPort) 是否匹配候选后端 Host。
+//
+// 候选 host 显式带端口时端口必须与 Origin 端口相等（Origin 默认端口已按 scheme 补
+// 成 443/80）：例如 Origin https://example.com（443）vs Host example.com:80 → 不等；
+// 候选 host 不带端口（反代 Host $host 或外部端口映射到内部口）时端口视为通配，仅要求
+// hostname 相等——攻击者无法让受害浏览器的 Host 变成别的域名，不放松同源边界。
+// rawHost 支持 host、host:port、[v6]:port、[v6] 与裸 IPv6。
+func originMatchesHost(oHost, oPort, rawHost string) bool {
+	h := strings.ToLower(strings.TrimSpace(rawHost))
+	if h == "" {
+		return false
+	}
+	var candHost, candPort string
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		candHost, candPort = host, port
+	} else {
+		// 不带端口，或裸 IPv6 字面量（无方括号/无端口）：按整个 host 归一处理。
+		candHost = strings.Trim(h, "[]")
+	}
+	candHost = strings.ToLower(strings.Trim(candHost, "[]"))
+	if candHost == "" || candHost != strings.ToLower(oHost) {
+		return false
+	}
+	if candPort == "" {
+		return true
+	}
+	return candPort == oPort
 }
 
 // apiKey 当前生效密钥（Live 优先，回落静态字段）。
@@ -598,7 +702,7 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.cfg.Pool.Revive(uid)
-	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
+	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断/连败降权）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -783,7 +887,17 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	go p.cfg.Scheduler.RunKeepaliveNow()
+	if !p.keepaliveStarted.CompareAndSwap(false, true) {
+		// 连点：返回 200 + ok/started 保持前端 app.js 既有提示（它只看状态码），
+		// 附加 already_running 标记且不再起第二个协程，避免后台叠加。
+		log.Printf("panel: 手动全量保活已在执行，忽略重复触发")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "already_running": true})
+		return
+	}
+	go func() {
+		defer p.keepaliveStarted.Store(false)
+		p.cfg.Scheduler.RunKeepaliveNow()
+	}()
 	log.Printf("panel: 手动全量保活已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }

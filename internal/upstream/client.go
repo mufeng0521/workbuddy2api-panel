@@ -996,20 +996,98 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		return nil, &Error{
+			Kind:       kind,
+			Status:     resp.StatusCode,
+			Msg:        truncate(string(raw), 200),
+			RetryAfter: retryAfterFrom(resp.Header, raw),
+		}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
 	}
 	if env.Code != 0 {
-		kind := Classify(resp.StatusCode, env.Msg)
+		// 传完整 body（而非仅 env.Msg）：Classify 里 isChannelRefused / IsAccountRestricted /
+		// 6021 / 14018 等需要按业务 code 判定的分支只有看到 JSON 原始字段才能命中。
+		kind := Classify(resp.StatusCode, string(raw))
+		// 业务信封 code=429 本身就是限流语义：HTTP 200 不触发 Classify 的 status==429
+		// 分支，msg 也可能不含 rate limit 关键词，这里兜底归 ErrSoftRate。
+		if env.Code == 429 && (kind == ErrNone || kind == ErrClient) {
+			kind = ErrSoftRate
+		}
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		return nil, &Error{
+			Kind:       kind,
+			Status:     resp.StatusCode,
+			Msg:        fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160)),
+			RetryAfter: retryAfterFrom(resp.Header, raw),
+		}
 	}
 	return env.Data, nil
+}
+
+// retryAfterFrom 解析上游明示的等待时长：响应头优先（ParseRetryAfter 已做非正/
+// 超上限丢弃），头缺失/不可用时再从 JSON body 的 retry_after / retry_policy.retry_after
+// 兜底。解析不到返回 0（调用方回落本地计算）。
+func retryAfterFrom(hdr http.Header, raw []byte) time.Duration {
+	if d, ok := ParseRetryAfter(hdr); ok && d > 0 {
+		return d
+	}
+	if d, ok := parseRetryAfterBody(raw); ok && d > 0 {
+		return d
+	}
+	return 0
+}
+
+// parseRetryAfterBody 从错误响应体（JSON object）提取上游明示的等待秒数：
+// 顶层 retry_after（数字或字符串秒数）优先，其次 retry_policy.retry_after。
+// 仅接受正数；body 不是 JSON object / 字段缺失/非法时返回 false，不臆造等待时长。
+func parseRetryAfterBody(raw []byte) (time.Duration, bool) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return 0, false
+	}
+	if d, ok := parseRetryAfterSeconds(obj["retry_after"]); ok {
+		return d, true
+	}
+	if rpRaw, ok := obj["retry_policy"]; ok {
+		var rp map[string]json.RawMessage
+		if err := json.Unmarshal(rpRaw, &rp); err == nil {
+			if d, ok := parseRetryAfterSeconds(rp["retry_after"]); ok {
+				return d, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// parseRetryAfterSeconds 解析秒数字段（JSON 数字或字符串形态），只返回正值。
+// 上限 1e9 秒仅防 time.Duration 乘后溢出（非业务封顶，业务封顶交给调用方）。
+func parseRetryAfterSeconds(raw json.RawMessage) (time.Duration, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		s = strings.TrimSpace(s)
+	} else {
+		var n json.Number
+		if err := json.Unmarshal(raw, &n); err != nil {
+			return 0, false
+		}
+		s = n.String()
+	}
+	if s == "" {
+		return 0, false
+	}
+	secs, err := strconv.ParseFloat(s, 64)
+	if err != nil || !(secs > 0) || secs > 1e9 {
+		return 0, false
+	}
+	return time.Duration(secs * float64(time.Second)), true
 }
 
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），

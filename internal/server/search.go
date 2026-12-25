@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
@@ -59,6 +60,10 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 	var lastErr error
 	var lastStatus int
 	var lastKind upstream.ErrKind
+	// lastFromRefresh 标记 lastErr 是否来自 token 刷新失败：末端出口据此固定简洁
+	// 503 文案，不透传 refresh 端点的账号级原文（如 14017 trial not activated）与
+	// 按该 ErrKind 生成的误导性 hint。每次改写 lastErr 时同步更新（Search 失败清零）。
+	var lastFromRefresh bool
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		acct := h.cfg.Pool.PickExcluding(tried)
@@ -76,24 +81,66 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
 		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
+		// 懒刷新失败口径与 chat 完全一致：不调 applyErrorPolicy / NoteFailures /
+		// NoteError（刷新端点失败不代表搜索凭证坏）；仅按失败类型处置当前号。
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
+			now := time.Now()
+			if h.refreshBackoffActive(now) {
+				// 与 chat 共用进程级懒刷新退避闸：窗口内不再打上游 refresh 端点。
+				// token 尚未过期 → 跳过刷新直接用现有 token 搜索；已过期 → 软冷却
+				// 当前号 2m 并换号（不拿过期 token 白撞上游）。
+				if accountTokenExpired(acct, now) {
+					h.cfg.Pool.CooldownAuthOnly(acct.UID, 2*time.Minute, "token refresh backoff; access token expired")
+					h.cfg.Pool.Release(acct.UID)
+					if !rotateBackoff(i, ctx) {
+						break
+					}
+					continue
+				}
+				log.Printf("INFO: [server] search lazy refresh skipped by backoff gate acct=%s: token still valid",
+					logfmt.Label(acct.UID, acct.Nickname))
+			} else if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
 				h.cfg.Pool.Release(acct.UID)
 				lastErr = rerr
+				lastFromRefresh = true
+				// 对外失败状态固定 503、lastKind 标服务端类（非 4xx）：refresh 的
+				// *upstream.Error 常带 401/429 上游状态码，直接透传会让客户端误以为
+				// 自己的 API key 出错或把上游 auth 限流当成搜索限流。
+				lastStatus = http.StatusServiceUnavailable
+				lastKind = upstream.ErrServer
 				var ue *upstream.Error
 				if errors.As(rerr, &ue) {
-					lastStatus, lastKind = ue.Status, ue.Kind
-					h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
+					if ue.Kind == upstream.ErrSessionDead {
+						h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+					} else {
+						// 刷新端点失败不代表搜索凭证坏（常见是上游对出口 IP 的 auth
+						// 接口限流/抖动/5xx）：绝不喂聊天熔断/连败计数，只给当前号短软
+						// 冷却。CooldownAuthOnly 不擦除已有 6004/11102 模型级状态。
+						dur := 2 * time.Minute
+						reason := "token refresh transient failure"
+						if ue.RetryAfter > 0 {
+							dur = clampDur(ue.RetryAfter, 60*time.Second, 30*time.Minute)
+							reason = "token refresh rate limited / retry-after"
+						}
+						h.cfg.Pool.CooldownAuthOnly(acct.UID, dur, reason)
+						// 429/Retry-After：打开进程级退避闸，窗口内后续请求不再打
+						// refresh 端点（token 有效则沿用现有 token，过期则换号）。
+						if ue.RetryAfter > 0 || ue.Status == http.StatusTooManyRequests || ue.Kind == upstream.ErrSoftRate {
+							gateDur := clampDur(ue.RetryAfter, refreshBackoffMin, refreshBackoffMax)
+							h.noteRefreshBackoff(gateDur)
+							log.Printf("WARN: [server] search token refresh backoff gate armed for %s acct=%s err=%v",
+								gateDur, logfmt.Label(acct.UID, acct.Nickname), rerr)
+						}
+					}
 				} else {
-					h.cfg.Pool.NoteFailures(acct.UID)
-					lastStatus = http.StatusServiceUnavailable
+					// 传输层故障（网络错误/解析失败）：同样不喂聊天熔断，只短软冷却。
+					h.cfg.Pool.CooldownAuthOnly(acct.UID, 2*time.Minute, "token refresh transient failure")
 				}
 				if !rotateBackoff(i, ctx) {
 					break
 				}
 				continue
-			}
-			if serr := acct.SaveAtomic(); serr != nil {
+			} else if serr := acct.SaveAtomic(); serr != nil {
 				// 刷新成功但落盘失败：下次启动会拿旧 token，必须暴露。
 				log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v",
 					logfmt.Label(acct.UID, acct.Nickname), serr)
@@ -112,6 +159,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			return out, nil
 		}
 		lastErr = serr
+		lastFromRefresh = false
 		var ue *upstream.Error
 		if errors.As(serr, &ue) {
 			lastStatus, lastKind = ue.Status, ue.Kind
@@ -139,6 +187,16 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			status: http.StatusServiceUnavailable,
 			msg:    "all accounts are temporarily unavailable, please retry later",
 			hint:   hint,
+		}
+	}
+	if lastFromRefresh {
+		// refresh 失败代表网关侧的 token 刷新暂不可用（账号已做短软冷却），不是
+		// 调用方账号/请求的问题：固定 503 + 通用重试文案，既不暴露 refresh 端点
+		// 返回的账号级原文（如 14017 trial not activated），也不生成误导性 hint。
+		return nil, &searchFailure{
+			status: http.StatusServiceUnavailable,
+			msg:    "token refresh temporarily unavailable, please retry",
+			hint:   "pool token refresh busy, retry later",
 		}
 	}
 	status := http.StatusServiceUnavailable

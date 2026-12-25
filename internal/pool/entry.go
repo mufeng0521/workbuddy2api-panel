@@ -112,7 +112,7 @@ type Status struct {
 	LastSuccessTime time.Time  `json:"last_success,omitempty"`
 	LastErrTime     time.Time  `json:"last_err,omitempty"`
 	// CheckinDone 本地今日已签到（签到成功或上游"今天已签到"幂等拒绝均算）。
-	// global 域账号无签到体系，恒为 false。面板签到按钮据此显示 签到/已签。
+	// CN 与 global 个人号签到成功均会置位（企业号无签到体系保持 false）。面板签到按钮据此显示 签到/已签。
 	CheckinDone bool        `json:"checkin_done,omitempty"`
 	TokenUsage  TokenUsage  `json:"token_usage,omitempty"`
 	// ModelCosts 每模型实测成本台账（P1-anti-monopoly 可观测性）：运维据此自查
@@ -129,6 +129,8 @@ type Status struct {
 	InFlight     int       `json:"in_flight"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
+	// LatencyEwmaMs 流式首字节延迟（TTFB）EWMA（毫秒；运行态，不持久化；0 = 尚无样本）。
+	LatencyEwmaMs float64 `json:"latency_ewma_ms,omitempty"`
 }
 
 // ModelCostStatus 单个 (账号, 模型) 的成本台账行（P1-anti-monopoly 可观测性）。
@@ -162,7 +164,7 @@ type RateLimitedModel struct {
 // modelCooldown 单个 (账号, 模型) 的模型级独立冷却记录。
 // 承载两种「该模型在此账号上不可用」语义：
 //   - 6004 模型级限流：Until 对齐上游重置墙钟；ResetAt 记录权威恢复时刻。
-//   - 11102 该后端无此模型：Until 为指数退避 TTL（6h 起、封顶 24h）；Hits 记录
+//   - 11102 该后端无此模型：Until 为指数退避 TTL（5m 起、封顶 30m）；Hits 记录
 //     累计命中次数驱动退避（6004 无 hits 概念，Hits 恒 0）。
 type modelCooldown struct {
 	// Until 该模型的冷却截止（6004：now+min(resetAt-now, soft_rate_max)；11102：now+退避 TTL）。
@@ -242,7 +244,7 @@ type entry struct {
 	// 与 until（全账号级）正交：6004 只写本表、不写 until，因此多个模型同时 6004 时
 	// 各自独立计时，互不覆盖（A 触发后 B 再触发，A 的冷却截止不被 B 覆盖——这是
 	// 单 until 字段做不到的）。仅 6004 触发时记录；空 map = 无模型级限流（不豁免）。
-	// 运行态语义（不持久化）：重启清零，退化为仅账号级 until 冷却的现状。
+	// 持久化到 state.json / Redis 快照（stateAccount.ModelCooldowns，含 11102 的 Hits）。
 	modelCooldowns map[string]modelCooldown
 	// sessionDeadFails 连续 12153（ErrSessionDead）计数。12153 在真实环境会被临时性触发
 	// （网络抖动/上游闪断/refresh 竞态），一次失败就永久禁用太粗暴——连续达到阈值才判死。
@@ -270,6 +272,13 @@ type entry struct {
 	modelCost map[string]modelCostEntry
 	// inFlight 单账号在途请求数（运行态，不持久化）。用 atomic 避免 Pick 热路径拿写锁。
 	inFlight atomic.Int64
+	// latencyEwmaMs 流式首字节延迟（TTFB）EWMA（毫秒；运行态，不持久化）。
+	// 由 NoteLatency 在流式成功且拿到真实 TTFB 时更新；不按模型分桶（长思考模型
+	// 可能抬高该号整体 EWMA，已知取舍）。重启归零重新学习（不每样本置 dirty）。
+	latencyEwmaMs float64
+	// latencySamples 累计 TTFB 观测样本数（运行态，不持久化），用于区分无样本
+	// 与首样本，也是延迟基准中位数的最低参与门槛（候选有效样本 < 2 不做调整）。
+	latencySamples int
 }
 
 // modelCostOf 返回该账号在指定 model 上的有效成本观测；无观测或观测过期返回 ok=false。
@@ -494,12 +503,14 @@ type stateAccount struct {
 }
 
 // stateModelCooldown 单个 (账号, 模型) 的模型级独立冷却持久化记录，与运行态
-// modelCooldown 同构（Until/ResetAt/Reason 字段名与语义对齐），落盘/恢复往返无损。
-// Hits 不落盘（重启后 11102 退避从 6h 基数重新学习，同 modelCost 口径）。
+// modelCooldown 同构（Until/ResetAt/Reason/Hits/AuditOnly 字段名与语义对齐），
+// 落盘/恢复往返无损。Hits 落盘：11102 指数退避进度跨重启保留；旧 state.json
+// 缺 hits 字段时反序列化为 0，恢复后首次命中从 hits=1（5m 基数）重新开始。
 type stateModelCooldown struct {
 	Until     time.Time `json:"until"`
 	ResetAt   time.Time `json:"reset_at,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
+	Hits      int       `json:"hits,omitempty"`
 	AuditOnly bool      `json:"audit_only,omitempty"`
 }
 

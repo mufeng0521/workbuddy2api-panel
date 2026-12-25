@@ -221,6 +221,36 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 	}
 }
 
+// CooldownAuthOnly auth/token refresh 端点失败专用软冷却：只写账号级 until
+// （coolKind=CoolSoft）并置 dirty，**绝不调用 clearRoutingModelCooldownsLocked**。
+// 为什么与 Cooldown 分开：refresh/保活失败与聊天模型豁免无关，不能因为一次
+// token 刷新失败就把该号上已有的 6004 模型级限流冷却或 11102 负缓存一并擦掉
+// （那会让本该规避的模型重新被选中，重复撞限流/11102）。
+//
+// 两条保护（避免 refresh 失败冷却破坏更长/更严重的既有状态）：
+//   - 有效 CoolHard（余额耗尽冷却到次日 04:00）绝不被覆盖/降级：refresh 在途
+//     （最长 30s）期间并发请求可能因 402 已写 CoolHard，refresh 失败返回后不能
+//     把 until/kind 洗成短软冷却（否则 reviveCoolingLocked 只认 CoolHard 的凭据丢失）。
+//   - 已有更晚截止的有效冷却（含更长 CoolSoft）不被缩短。
+func (p *Pool) CooldownAuthOnly(uid string, d time.Duration, reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		now := time.Now()
+		newUntil := now.Add(d)
+		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
+			return // 有效 CoolHard 优先保留，不覆盖、不动 dirty
+		}
+		if !e.until.IsZero() && now.Before(e.until) && e.until.After(newUntil) {
+			return // 既有冷却更晚：不缩短
+		}
+		e.until = newUntil
+		e.coolKind = CoolSoft
+		e.reason = reason
+		p.dirty.Store(true)
+	}
+}
+
 // CooldownSoftForModel 429 的**模型级**软冷却入口（issue #31）：把该模型的冷却截止
 // 精确对齐到上游重置墙钟（不做指数堆加、不做 softStreak 计数）。
 //
@@ -310,12 +340,14 @@ func clearRoutingModelCooldownsLocked(e *entry) {
 }
 
 // modelBlock TTL 常量（11102 负缓存退避）：
-// 首次命中 6h；半开到期后允许放行重试，再次命中 TTL = base × 2^min(hits-1, shift)；
-// 封顶 24h（最多一天再试一次）。该模型请求成功即由 BlockModelClear 清除。
+// 首次命中 5m；半开到期后允许放行重试，再次命中 TTL = base × 2^min(hits-1, shift)；
+// 序列 5m → 10m → 20m → 30m（封顶，shift=4 时 40m 已超上限被钳到 30m）。
+// 取短基数/低封顶：11102 属确定性拒绝，但上游修复或账号权限变化应以分钟级探测
+// 重新验证，而不是把模型锁死一整天。该模型请求成功即由 BlockModelClear 清除。
 const (
-	modelBlockBaseTTL = 6 * time.Hour
+	modelBlockBaseTTL = 5 * time.Minute
 	modelBlockShift   = 4
-	modelBlockMaxTTL  = 24 * time.Hour
+	modelBlockMaxTTL  = 30 * time.Minute
 )
 
 // BlockModelBackoff 11102「该后端无此模型」的 (账号, 模型) 负缓存入口
@@ -360,6 +392,17 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
 	p.dirty.Store(true)
 }
 
+// isModelBlockNegativeCache 判定模型冷却条目是否属于 11102/11158 确定性拒绝
+// 负缓存（BlockModelClear 用：成功请求对该模型实测又通了，两类确定性拒绝都可清）。
+// 只认 11102/11158 reason 前缀；AuditOnly 仅供展示、6004 限流有上游重置墙钟
+// 语义，均不参与清理。注意 SelfHealModelBlocks 口径更窄：只清 11102，不清 11158。
+func isModelBlockNegativeCache(mc modelCooldown) bool {
+	if mc.AuditOnly {
+		return false
+	}
+	return strings.HasPrefix(mc.Reason, "11102") || strings.HasPrefix(mc.Reason, "11158")
+}
+
 // BlockModelClear 清除 (账号, 模型) 的确定性模型拒绝负缓存（11102/11158；该模型
 // 实测又通了）。半开探测或正常请求对该模型成功后调用（handler 成功路径）。只清
 // 这两类条目、不碰 6004 独立冷却表——6004 有自身上游重置墙钟语义，成功不该抹掉。
@@ -374,7 +417,7 @@ func (p *Pool) BlockModelClear(uid, model string) {
 		return
 	}
 	mc, exists := e.modelCooldowns[model]
-	if !exists || (!strings.HasPrefix(mc.Reason, "11102") && !strings.HasPrefix(mc.Reason, "11158")) {
+	if !exists || !isModelBlockNegativeCache(mc) {
 		return
 	}
 	delete(e.modelCooldowns, model)
@@ -382,6 +425,77 @@ func (p *Pool) BlockModelClear(uid, model string) {
 		e.modelCooldowns = nil
 	}
 	p.dirty.Store(true)
+}
+
+// SelfHealModelBlocks 清理指定域可选账号上指定模型的 **11102** 负缓存
+// （上游重新开放该模型后，供管理入口或定时自愈主动解除模型锁）。
+//   - realm 非空时只清理 e.a.Realm()==realm 的账号（cn 自愈绝不清 global 的
+//     同名模型负缓存）；realm 为空 = 全池。
+//   - exclude 为请求级已尝试账号集合（传 nil 表示不排除）：被本请求排除的账号
+//     不清 11102——清掉它们既消耗节流又无法被本请求重选，还会白清其它并发会话
+//     需要的负缓存。只有「未被本请求排除且清理后仍在池内可选状态」的账号的
+//     11102 才被清理。
+//   - 只清 11102 前缀且非 AuditOnly 的条目：11158 是账号类型无权限，不应被全池
+//     自愈反复清除重撞（成功请求仍可由 BlockModelClear 清除 11158）；6004 限流
+//     与 AuditOnly 展示项同样不碰。因此口径比 BlockModelClear 更窄。
+//   - disabled/paused 账号不参与（其状态不接流量，不在自愈范围内）；遍历时顺手
+//     prune 已过期的模型冷却保持台账整洁。
+//
+// 若清理了条目则置 dirty 并打一行日志（带模型/realm/条数），返回清理条数。
+func (p *Pool) SelfHealModelBlocks(model, realm string, exclude map[string]bool) int {
+	if model == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	removed := 0
+	for uid, e := range p.byUID {
+		if realm != "" && e.a.Realm() != realm {
+			continue
+		}
+		if e.disabled || e.paused {
+			continue
+		}
+		if exclude != nil && exclude[uid] {
+			continue
+		}
+		e.pruneExpiredModelCooldowns(now)
+		mc, ok := e.modelCooldowns[model]
+		if !ok || mc.AuditOnly || !strings.HasPrefix(mc.Reason, "11102") {
+			continue
+		}
+		delete(e.modelCooldowns, model)
+		if len(e.modelCooldowns) == 0 {
+			e.modelCooldowns = nil
+		}
+		removed++
+	}
+	if removed > 0 {
+		p.dirty.Store(true)
+		log.Printf("[pool] selfheal model block model=%s realm=%q cleared=%d", model, realm, removed)
+	}
+	return removed
+}
+
+// HealthyCountForRealm 返回指定域下当前健康（未禁用、未暂停、无有效冷却/熔断/
+// 降权）的账号数；realm == "" 统计全部域。口径与 CountsDetailedForRealm 的
+// healthy 计数一致（e.healthy 自带 disabled/paused 判定，这里显式列出便于阅读）。
+func (p *Pool) HealthyCountForRealm(realm string) int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	n := 0
+	for _, e := range p.byUID {
+		if realm != "" && e.a.Realm() != realm {
+			continue
+		}
+		if e.disabled || e.paused || !e.healthy(now) {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // ModelBlockStatus 描述某模型在全池范围内因模型级冷却而不可选的情况。

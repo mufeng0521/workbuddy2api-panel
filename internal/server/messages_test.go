@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -337,5 +339,190 @@ func TestMessagesResponseIDsAreUnique(t *testing.T) {
 	}
 	if !strings.HasPrefix(a.ID, "msg_wb2api_") {
 		t.Errorf("msg id=%q want msg_wb2api_ 前缀", a.ID)
+	}
+}
+
+// TestMessagesSearchLazyRefreshRateLimitAlignedWithChat 搜索懒刷新遇 429 与 chat
+// 同口径：不调 applyErrorPolicy/NoteFailures/NoteError、不禁用该号；只 CooldownAuthOnly
+// 短冷却当前号并打开进程级 refresh 退避闸；同池下一个 token 未过期的号跳过
+// RefreshToken（不打 refresh HTTP）直接用现有 token 完成搜索。
+func TestMessagesSearchLazyRefreshRateLimitAlignedWithChat(t *testing.T) {
+	fastRotation(t)
+	var refreshCalls, searchCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/plugin/auth/token/refresh":
+			refreshCalls.Add(1)
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"code":11140,"msg":"rate limiting"}`))
+		case "/agenttool/v1/search":
+			searchCalls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer at-r2" {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"code":500,"msg":"unexpected account"}`))
+				return
+			}
+			_, _ = w.Write([]byte(searchOKBody))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	// 即将过期（默认 RefreshSkew=10m）但尚未过期：需要走懒刷新分支，但退避闸内
+	// 第二个号仍可用现有 token 直接搜索。
+	exp := time.Now().Add(5 * time.Minute).Unix()
+	p := testPoolWith(
+		&auth.Auth{UID: "r1", AccessToken: "at-r1", RefreshToken: "rt-r1", ExpiresAt: exp},
+		&auth.Auth{UID: "r2", AccessToken: "at-r2", RefreshToken: "rt-r2", ExpiresAt: exp},
+	)
+	p.SetCredits("r1", 2000, 0) // 确定性先选 r1
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	rec := doMessages(t, h, "", messagesBody("Perform a web search for the query: golang", true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s (r2 应以现有 token 完成搜索)", rec.Code, rec.Body)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refresh calls=%d want 1 (退避闸内 r2 不得再打 refresh)", got)
+	}
+	if got := searchCalls.Load(); got != 1 {
+		t.Fatalf("search calls=%d want 1 (r2 应完成搜索)", got)
+	}
+	st1, ok := p.Status("r1")
+	if !ok {
+		t.Fatal("r1 missing")
+	}
+	if st1.Disabled {
+		t.Errorf("r1 must not be disabled on refresh 429: %+v", st1)
+	}
+	if st1.ErrTotal != 0 || st1.BreakerFails != 0 || st1.ConsecutiveFails != 0 {
+		t.Errorf("refresh 429 must not feed NoteError/NoteFailures: %+v", st1)
+	}
+	if !st1.Cooling || st1.CoolKind != "soft_rate" {
+		t.Errorf("r1 should be in soft cooldown: %+v", st1)
+	}
+	if st1.Reason != "token refresh rate limited / retry-after" {
+		t.Errorf("r1 reason=%q", st1.Reason)
+	}
+	if st1.CoolRemaining < 110 || st1.CoolRemaining > 121 {
+		t.Errorf("r1 cool_remaining_sec=%d want ~120 (Retry-After)", st1.CoolRemaining)
+	}
+	gate := time.Unix(0, h.refreshBackoffUntil.Load())
+	if !gate.After(time.Now()) || gate.After(time.Now().Add(3*time.Minute)) {
+		t.Errorf("refresh backoff gate=%v want ~now+120s", gate)
+	}
+	st2, _ := p.Status("r2")
+	if st2.Cooling || st2.Disabled {
+		t.Errorf("r2 should remain healthy: %+v", st2)
+	}
+}
+
+// TestMessagesSearchLazyRefreshSessionDeadReturns503 搜索懒刷新遇 12153：
+// 该号照常 Disable（与 chat 文案一致），对外回 503（不得把上游账号 token 失效的
+// 401 透传成调用方 API key 错误），且不调用搜索端点。
+func TestMessagesSearchLazyRefreshSessionDeadReturns503(t *testing.T) {
+	fastRotation(t)
+	var refreshCalls, searchCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/plugin/auth/token/refresh":
+			refreshCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":12153,"msg":"Offline user session not found"}`))
+		case "/agenttool/v1/search":
+			searchCalls.Add(1)
+			_, _ = w.Write([]byte(searchOKBody))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	p := testPoolWith(&auth.Auth{
+		UID: "r1", AccessToken: "at-r1", RefreshToken: "rt-r1",
+		ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+	})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	rec := doMessages(t, h, "", messagesBody("Perform a web search for the query: golang", true))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d want 503 (12153 的上游 401 不得透传给客户端) body=%s", rec.Code, rec.Body)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refresh calls=%d want 1", got)
+	}
+	if got := searchCalls.Load(); got != 0 {
+		t.Fatalf("search calls=%d want 0 (refresh 失败不得继续搜索)", got)
+	}
+	st, ok := p.Status("r1")
+	if !ok {
+		t.Fatal("r1 missing")
+	}
+	if !st.Disabled || st.DisabledReason != "refresh session dead" {
+		t.Errorf("12153 refresh must disable r1 with aligned reason: %+v", st)
+	}
+}
+
+// TestMessagesSearchRefreshFailureHidesUpstreamAccountError 搜索懒刷新遇到
+// 401 + 14017（trial not activated，ErrAccountFault）：对外固定 503 + 简洁可重试
+// 文案，不透传 refresh 端点的账号级原文（14017/trial not activated），也不按该
+// ErrKind 生成误导性 hint（问题在网关 refresh 暂不可用，不是调用方账号被限制）。
+func TestMessagesSearchRefreshFailureHidesUpstreamAccountError(t *testing.T) {
+	fastRotation(t)
+	var refreshCalls, searchCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/plugin/auth/token/refresh":
+			refreshCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"code":14017,"msg":"trial not activated"}`))
+		case "/agenttool/v1/search":
+			searchCalls.Add(1)
+			_, _ = w.Write([]byte(searchOKBody))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	p := testPoolWith(&auth.Auth{
+		UID: "r1", AccessToken: "at-r1", RefreshToken: "rt-r1",
+		ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+	})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+
+	rec := doMessages(t, h, "", messagesBody("Perform a web search for the query: golang", true))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code=%d want 503 body=%s", rec.Code, rec.Body)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refresh calls=%d want 1", got)
+	}
+	if got := searchCalls.Load(); got != 0 {
+		t.Fatalf("search calls=%d want 0 (refresh 失败不得继续搜索)", got)
+	}
+	body := rec.Body.String()
+	for _, leak := range []string{"trial not activated", "14017", "account-level fault", "request channel", "session expired"} {
+		if strings.Contains(body, leak) {
+			t.Errorf("body leaked %q: %s", leak, body)
+		}
+	}
+	var out struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("error body must be JSON: %v", err)
+	}
+	if out.Type != "error" || out.Error.Type != "api_error" {
+		t.Errorf("error envelope=%+v want api_error (503 must not map to rate_limit_error)", out)
+	}
+	if !strings.Contains(out.Error.Message, "token refresh") || !strings.Contains(out.Error.Message, "retry") {
+		t.Errorf("message=%q want concise refresh-unavailable retry wording", out.Error.Message)
 	}
 }

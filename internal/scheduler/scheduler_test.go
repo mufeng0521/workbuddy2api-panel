@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -693,5 +694,253 @@ func TestPausedStillTravels(t *testing.T) {
 	s.RunTravelNow()
 	if got := f.travelCalls.Load(); got != 2 {
 		t.Errorf("travel status calls=%d want 2（u1 + 暂停号 u2 照常旅行）", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 保活安全化：临期闸门 / 账号间隔 / 429 熔断
+// ---------------------------------------------------------------------------
+
+// zeroKeepaliveGap 把实例的自动/手动保活账号间隔置 0（测试不真睡），仅本实例生效。
+func zeroKeepaliveGap(t *testing.T, s *Scheduler) {
+	t.Helper()
+	s.keepaliveGapFn = func() time.Duration { return 0 }
+	s.keepaliveManualGapFn = func() time.Duration { return 0 }
+}
+
+// TestRunKeepalive429CircuitBreaker 保活遇 429 立即熔断：本轮终止、后续账号零调用，
+// 且不写 Pool.Cooldown（健康聊天号不受影响、已有模型级冷却不被擦除）。
+func TestRunKeepalive429CircuitBreaker(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rt := r.Header.Get("X-Refresh-Token")
+		mu.Lock()
+		calls[rt]++
+		mu.Unlock()
+		switch rt {
+		case "rt-u1", "rt-u2":
+			w.Write([]byte(`{"code":0,"data":{"accessToken":"new-` + rt + `","expiresIn":3600}}`))
+		case "rt-u3":
+			w.Header().Set("Retry-After", "600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"code":11000,"msg":"too many requests"}`))
+		default:
+			w.Write([]byte(`{"code":0,"data":{"accessToken":"new-` + rt + `","expiresIn":3600}}`))
+		}
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	for _, uid := range []string{"u1", "u2", "u3", "u4", "u5"} {
+		p.Add(&auth.Auth{UID: uid, AccessToken: "old", RefreshToken: "rt-" + uid, ExpiresAt: 1})
+	}
+	// u3 预先带 6004 模型级冷却：429 熔断不得写账号级冷却把它擦掉。
+	p.CooldownSoftForModel("u3", time.Minute, time.Now().Add(time.Hour), "glm-5.3", "6004 model rate limit")
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+	zeroKeepaliveGap(t, s)
+	s.runKeepalive(context.Background(), false)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls["rt-u1"] != 1 || calls["rt-u2"] != 1 || calls["rt-u3"] != 1 {
+		t.Errorf("前 3 个号应各刷新一次: calls=%v", calls)
+	}
+	if calls["rt-u4"] != 0 || calls["rt-u5"] != 0 {
+		t.Errorf("429 后剩余账号必须零调用（提前 return）: calls=%v", calls)
+	}
+	st, _ := p.Status("u3")
+	if st.Cooling || st.Disabled {
+		t.Errorf("429 熔断不得写入账号级聊天冷却/禁用: %+v", st)
+	}
+	foundModel := false
+	for _, m := range st.RateLimitedModels {
+		if m.Model == "glm-5.3" {
+			foundModel = true
+		}
+	}
+	if !foundModel {
+		t.Errorf("u3 既有 glm-5.3 模型级冷却应保留: %+v", st.RateLimitedModels)
+	}
+	for _, uid := range []string{"u1", "u2"} {
+		if st, _ := p.Status(uid); st.Cooling || st.Disabled {
+			t.Errorf("%s 刷新成功后不应冷却/禁用: %+v", uid, st)
+		}
+	}
+}
+
+// TestRunKeepaliveExpiryGate 默认窗口 0（不裁剪）时自动排程全量刷；显式配置
+// KeepaliveRefreshWindow=24h 时才只刷临期/到期未知账号；手动 RunKeepaliveNow
+// 不受窗口限制。
+func TestRunKeepaliveExpiryGate(t *testing.T) {
+	newCase := func(t *testing.T, window time.Duration) (*Scheduler, func() map[string]int) {
+		t.Helper()
+		var mu sync.Mutex
+		calls := map[string]int{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rt := r.Header.Get("X-Refresh-Token")
+			mu.Lock()
+			calls[rt]++
+			mu.Unlock()
+			w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		now := time.Now()
+		p := pool.New("")
+		p.Add(&auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt-far", ExpiresAt: now.Add(50 * 24 * time.Hour).Unix()})
+		p.Add(&auth.Auth{UID: "u2", AccessToken: "old", RefreshToken: "rt-near", ExpiresAt: now.Add(time.Hour).Unix()})
+		p.Add(&auth.Auth{UID: "u3", AccessToken: "old", RefreshToken: "rt-unknown", ExpiresAt: 0})
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		s := New(Config{Pool: p, Upstream: up, KeepaliveRefreshWindow: window})
+		zeroKeepaliveGap(t, s)
+		snapshot := func() map[string]int {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make(map[string]int, len(calls))
+			for k, v := range calls {
+				out[k] = v
+			}
+			return out
+		}
+		return s, snapshot
+	}
+
+	t.Run("默认窗口 0 全量刷", func(t *testing.T) {
+		s, calls := newCase(t, 0)
+		s.runKeepalive(context.Background(), false)
+		got := calls()
+		if got["rt-far"] != 1 || got["rt-near"] != 1 || got["rt-unknown"] != 1 {
+			t.Errorf("默认窗口 0 自动保活应全量刷新: calls=%v", got)
+		}
+	})
+
+	t.Run("显式 24h 窗口只刷临期", func(t *testing.T) {
+		s, calls := newCase(t, 24*time.Hour)
+		s.runKeepalive(context.Background(), false)
+		got := calls()
+		if got["rt-far"] != 0 {
+			t.Errorf("50d 账号在 24h 窗口外应跳过: calls=%v", got)
+		}
+		if got["rt-near"] != 1 || got["rt-unknown"] != 1 {
+			t.Errorf("临期（1h）与到期时间未知（0）账号应各刷一次: calls=%v", got)
+		}
+		s.RunKeepaliveNow() // 手动路径忽略窗口，全量强刷
+		got = calls()
+		if got["rt-far"] != 1 || got["rt-near"] != 2 || got["rt-unknown"] != 2 {
+			t.Errorf("手动 RunKeepaliveNow 应全量强刷: calls=%v", got)
+		}
+	})
+}
+
+// TestKeepaliveRefreshWindowDefault 默认窗口 0 = 不裁剪（全量滚动刷），显式配置透传。
+func TestKeepaliveRefreshWindowDefault(t *testing.T) {
+	if got := New(Config{}).keepaliveRefreshWindow(); got != 0 {
+		t.Errorf("default window=%v want 0 (full refresh)", got)
+	}
+	if got := New(Config{KeepaliveRefreshWindow: 2 * time.Hour}).keepaliveRefreshWindow(); got != 2*time.Hour {
+		t.Errorf("custom window=%v want 2h", got)
+	}
+}
+
+// TestRunKeepaliveTransientErrorContinuesWithoutChatCooldown 非 429 非 12153 失败（5xx）
+// 只记日志继续下一个账号，不写 Pool.Cooldown：健康聊天号不受影响，已有 6004 模型级
+// 冷却保留。
+func TestRunKeepaliveTransientErrorContinuesWithoutChatCooldown(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("X-Refresh-Token") == "rt-bad" {
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte(`boom`))
+			return
+		}
+		w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt-bad", ExpiresAt: 1})
+	p.Add(&auth.Auth{UID: "u2", AccessToken: "old", RefreshToken: "rt-ok", ExpiresAt: 1})
+	// u1 预先带 6004 模型级冷却：保活失败不得写账号级冷却把它擦掉。
+	p.CooldownSoftForModel("u1", time.Minute, time.Now().Add(time.Hour), "glm-5.3", "6004 model rate limit")
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+	zeroKeepaliveGap(t, s)
+	s.runKeepalive(context.Background(), false)
+
+	if calls.Load() != 2 {
+		t.Errorf("瞬时失败后应继续下一个账号: calls=%d", calls.Load())
+	}
+	for _, uid := range []string{"u1", "u2"} {
+		st, _ := p.Status(uid)
+		if st.Cooling || st.Disabled {
+			t.Errorf("%s 保活失败/成功都不应写入账号级冷却: %+v", uid, st)
+		}
+	}
+	st, _ := p.Status("u1")
+	foundModel := false
+	for _, m := range st.RateLimitedModels {
+		if m.Model == "glm-5.3" {
+			foundModel = true
+		}
+	}
+	if !foundModel {
+		t.Errorf("u1 既有 glm-5.3 模型级冷却应保留: %+v", st.RateLimitedModels)
+	}
+	if got := p.ServableForModelRealm("glm-5.3", ""); got != 1 {
+		t.Errorf("glm-5.3 应只剩 u2 可用（u1 模型冷却保留）: got=%d want 1", got)
+	}
+	if got := p.ServableForModelRealm("kimi-k2", ""); got != 2 {
+		t.Errorf("两个账号对其他模型都应可用（无账号级冷却）: got=%d want 2", got)
+	}
+}
+
+// TestRunKeepaliveAutoSkipsWhenPreviousRoundRunning 自动排程与在跑轮次叠加时跳过本轮
+// （TryLock 失败直接返回，不打上游）。
+func TestRunKeepaliveAutoSkipsWhenPreviousRoundRunning(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1})
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+	zeroKeepaliveGap(t, s)
+
+	s.keepaliveMu.Lock()
+	s.runKeepalive(context.Background(), false) // TryLock 失败：应直接返回
+	s.keepaliveMu.Unlock()
+	if calls.Load() != 0 {
+		t.Errorf("上一轮未结束时自动保活应跳过: calls=%d", calls.Load())
+	}
+}
+
+// TestRunKeepaliveStopsOnContextCancel 自动保活在账号间隔等待中遇 ctx 取消立即收尾，
+// 剩余账号不再刷新（优雅停机不等 2s~5s 间隔睡满）。
+func TestRunKeepaliveStopsOnContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		cancel() // 第 1 个号刷新完成即取消 ctx
+		w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	for _, uid := range []string{"u1", "u2", "u3"} {
+		p.Add(&auth.Auth{UID: uid, AccessToken: "old", RefreshToken: "rt-" + uid, ExpiresAt: 1})
+	}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+	s.keepaliveGapFn = func() time.Duration { return time.Hour } // 未响应取消会卡住
+	s.runKeepalive(ctx, false)
+	if calls.Load() != 1 {
+		t.Errorf("ctx 取消后应停止刷新剩余账号: calls=%d want 1", calls.Load())
 	}
 }

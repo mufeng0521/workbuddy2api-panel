@@ -92,6 +92,8 @@ func (p *Pool) Revive(uid string) bool {
 	e.fails = 0
 	e.retryCount = 0
 	e.breakerUntil = time.Time{}
+	e.degradeUntil = time.Time{} // 连败降权同属临时惩罚，人工复活一并清零
+	e.consecutiveFails = 0
 	p.dirty.Store(true)
 	return true
 }
@@ -603,7 +605,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 拷贝一份：List 返回后 JSON 序列化在锁外进行，不能与 NoteModelCost 的
 		// 原地扣减共享底层数组（数据竞争）。
 		CreditsExpiryBuckets: append([]ExpiryBucket(nil), e.expiryBuckets...),
-		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil),
+		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
 		Disabled:                 e.disabled,
 		Paused:                   e.paused,
 		SuccessCount:             e.successCount,
@@ -620,6 +622,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		InFlight:                 int(e.inFlight.Load()),
 		BreakerFails:             e.fails,
 		BreakerUntil:             e.breakerUntil,
+		LatencyEwmaMs:            e.latencyEwmaMs,
 	}
 	// reason 仅在冷却/禁用中透出（issue #171）：软冷却按 until 到期恢复，
 	// 但 until/coolKind/reason 字段按设计不主动清理（NoteSuccess 注释：
@@ -647,6 +650,15 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 			if r := int64(time.Until(e.breakerUntil).Seconds() + 0.999); r > remaining {
 				remaining = r
 				st.CoolKind = "breaker"
+			}
+		}
+		if now.Before(e.degradeUntil) {
+			if r := int64(time.Until(e.degradeUntil).Seconds() + 0.999); r >= remaining {
+				remaining = r
+			}
+			if remaining > 0 && !now.Before(e.until) && !now.Before(e.breakerUntil) {
+				// 仅连败降权生效时不再落到默认零值 coolKind（hard_credit）
+				st.CoolKind = "soft_rate"
 			}
 		}
 		st.CoolRemaining = remaining

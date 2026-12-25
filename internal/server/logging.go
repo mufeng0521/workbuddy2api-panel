@@ -100,7 +100,8 @@ type chatStatsReader struct {
 	br                  *bufio.Reader
 	start               time.Time
 	ttfb                time.Duration
-	seen                bool // 已见过首个 data 帧（TTFB 只记一次）
+	seen                bool      // 已见过首个 data 帧（TTFB 只记一次）
+	firstFrameAt        time.Time // 首个 data 帧到达的绝对时刻（零值 = 尚未收到帧）
 	promptTokens        int
 	completionTokens    int
 	totalTokens         int
@@ -127,6 +128,10 @@ func newChatStatsReaderSince(r io.Reader, since time.Time) *chatStatsReader {
 
 // TTFB 返回首个 data 帧到达耗时；无帧时为 0。
 func (s *chatStatsReader) TTFB() time.Duration { return s.ttfb }
+
+// FirstFrameAt 返回首个 data 帧到达的绝对时刻；零值表示尚未收到任何 data 帧。
+// 供调用方以「本次上游尝试起点」为基准计算单号延迟（见 handler NoteLatency）。
+func (s *chatStatsReader) FirstFrameAt() time.Time { return s.firstFrameAt }
 
 // Tokens 返回末帧 usage.completion_tokens 与是否缺失；无 usage 时 ok=false。
 func (s *chatStatsReader) Tokens() (int, bool) { return s.completionTokens, s.hasCompletionTokens }
@@ -161,7 +166,9 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	}
 	if !s.seen {
 		s.seen = true
-		s.ttfb = time.Since(s.start)
+		now := time.Now()
+		s.firstFrameAt = now
+		s.ttfb = now.Sub(s.start)
 	}
 	var chunk struct {
 		Error json.RawMessage `json:"error"`

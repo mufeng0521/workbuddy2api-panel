@@ -77,7 +77,7 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | ⚡ **流式 + 非流式** | 出站强制 `stream:true`；SSE 帧按规范白名单重建；非流式由本地聚合为单响应 |
 | 🧠 **推理模型兼容** | DeepSeek 思维链注入（`thinking.type=enabled` + 默认档）、`reasoning_content` 多轮回填、effort 档位自动降级 |
 | 🔍 **联网搜索** | `POST /v1/search/messages` 把上游 `/agenttool/v1/search` 包成 Anthropic Messages 兼容形态（DSH 等客户端的搜索 provider 零改动接入）；复用账号池选号 / 在途租约 / token 刷新 / 错误冷却，出站请求头对齐官方客户端 |
-| 💬 **系统提示词体系** | 网关自有提示词替换客户端 system（默认 `custom`），从源头消灭 system 来源的内容误报；`passthrough` 遇拦截自动降级重试 |
+| 💬 **系统提示词体系** | 默认 `passthrough` 透传客户端原始 system（遇拦截时自动降级中性提示词重试）；`custom` 可显式换成网关自有提示词，`append` 追加 |
 | 🗑️ **指纹脱敏** | 出站请求体黑名单指纹字段清洗（可关闭），与提示词体系两层叠加 |
 | 📊 **可观测** | 每请求一行表格日志（TTFB / token 速率 / uid）；`/healthz` 带 `service` 身份标识可接负载均衡 / 宿主探活 |
 | 💾 **状态持久化** | 池状态本地原子落盘 + Upstash Redis 异步镜像（可选），重启择新恢复 |
@@ -381,6 +381,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | `state_file` | `./data/state.json` | 账号池状态持久化文件 |
 | `dns_servers` | 空 | **出站解析**用的 DNS 服务器（数组，按顺序试，都用不上才报错）；空 = 系统解析器。/etc/resolv.conf 不存在或不可用的环境（Android、精简容器）必须显式配，否则 Go 解析器会退回 `127.0.0.1:53`，查任何域名都变成"连本机 53 端口"（`dial tcp: lookup ... on [::1]:53: connection refused`）。只换 `Transport.DialContext`，不动超时与连接池 |
 | `server.read_timeout` | `300s` | 入站请求读取（含 body 上传）总时长上限；大上下文/文件块经反代转发超时会 400 `read body: i/o timeout`；`0` = 不限制；改动需重启（#100） |
+| `server.max_body_mb` | `0` | 入站请求体大小上限（MiB）：`0` = 不设网关侧上限、由上游自然裁定；`>0` = 超过该 MiB 数直接 413 `request_too_large`；重启生效（可用 `WB2A_MAX_BODY_MB` 覆盖） |
 | `panel.package_detail_limit` | `5` | 积分构成页单账号默认展示的最早到期包数；其余未用完包与已用完包聚合折叠 |
 | `logging.request_archive_enabled` | `true` | 请求元数据 JSONL 归档开关；不记录提示词、响应正文或 Authorization |
 | `logging.request_retention_days` | `7` | 请求归档保留天数；超期文件在启动和周期清理时删除 |
@@ -406,9 +407,12 @@ curl -s http://localhost:7863/v1/search/messages \
 | `upstream.idle_timeout_seconds` | `300` | 聊天流中空闲上限（活跃续命，静默断流） |
 | `upstream.user_agent` | 空 | 出站 User-Agent 覆盖（空 = 现状 `CLI/2.63.2 CodeBuddy/2.63.2`）。官网「使用端」列按出站 UA 服务端归因；官方 WorkBuddy 桌面 UA 为 `WorkBuddy/<version>`，需要时可配 |
 | `features.sanitize_blacklist_fingerprints` | `true` | 出站请求体黑名单指纹脱敏 |
+| `features.sanitize_extra_features` | `[]` | 追加的预检触发子串（可选，大小写敏感字面量；空串忽略）：命中后进入净化流程。**仅在 `features.sanitize_blacklist_fingerprints=true`（总开关开启）时执行**。仅 config.json / 配置接口可设，不走环境变量；当前面板配置表单暂未提供输入框，可通过 `POST /panel/api/config` 提交对应 JSON 字段热生效，或写入 `config.json` 后重启生效 |
+| `features.sanitize_extra_rewrites` | `[]` | 追加的正则替换规则，元素形如 `{"pattern":"...","replace":"..."}`（支持 `(?i)` 与 `$1` 捕获组，字面 `$` 用 `$$`，`replace` 空串表示删除；`pattern` 拒绝空模式与能匹配空串的零宽正则，如 `^`、`a*`）。**仅在 `features.sanitize_blacklist_fingerprints=true`（总开关开启）时执行**。先跑内置规则，再按配置顺序执行；只洗 messages 的 content / reasoning / reasoning_content / `tool_calls` 参数以及 `tools[].function.description` 文本，`name` / `parameters` 结构原样不动。保存前校验正则合法性：空模式/零宽正则/非法正则拒绝保存、不落盘且不影响线上旧规则；配置接口保存热生效（或重启载入 config.json）。当前面板配置表单暂未提供输入框，可通过 `POST /panel/api/config` 提交对应 JSON 字段 |
+| `features.strict_enterprise_session_gate` | `false` | 严格企业切换会话门控：默认 `false` = `enterpriseId` 为空的个人号即便 JWT 带 `token_source=enterprise_switch` 也正常执行成长任务队列、面板一键任务、活跃上报、连登管家、旅行、夜猫子（2026-12-25 线上实测常规 CN 个人号 token 普遍带此 claim 但个人成长体系正常）；设为 `true` 恢复按 `token_source` 跳过切换会话的旧行为。真企业号（`enterpriseId` 非空）始终跳过成长任务，不受此开关影响。`POST /panel/api/config` 保存热生效，也可用 `WB2A_STRICT_ENTERPRISE_SESSION_GATE` 覆盖 |
 | `models.hidden` | `[]` | 模型黑名单：不对外暴露的模型。裸名=两域都藏；`"cn:xxx"`/`"global:xxx"`=只藏该域。`GET /v1/models` 列表过滤 + `POST /v1/chat/completions` 点名拒绝（400 `model_unavailable`）。面板保存后热生效 |
-| `prompt.mode` | `custom` | 系统提示词模式：`custom` = 网关用自有提示词替换客户端 system；`append` = 开头连续 system/developer 块后插网关提示词（既有消息逐字不动）；`passthrough` = 透传客户端原始 system（降级重试仍切中性提示词） |
-| `prompt.file` | 空 | 提示词文件路径；空 = 内置默认（约 2KB）；路径非空但不可读 → 启动报错 |
+| `prompt.mode` | `passthrough` | 系统提示词模式：`passthrough`（默认，对齐上游）= 透传客户端原始 system（内容拦截时自动降级 Degraded 重试）；`custom` = 网关用自有提示词替换客户端 system（需显式设置）；`append` = 开头连续 system/developer 块后插网关提示词（既有消息逐字不动）。**修改后需重启进程生效（含 `prompt.file`）** |
+| `prompt.file` | 空 | 提示词文件路径；空 = 内置默认（约 2KB）；路径非空但不可读 → 启动报错；**修改后需重启进程生效** |
 | `upstash.url` / `upstash.token` | 空 | 空 = 纯内存模式（Noop 降级，功能照常） |
 | `pool.max_in_flight` | `3` | 单账号最大在途请求数（`0` = 不限） |
 | `pool.max_in_flight_global` | `2` | global 域单账号在途上限（国际版 WAF 风控更紧，压低并发） |
@@ -418,6 +422,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | `pool.fallback_probe_window` | `30s` | **全冷却兜底探测窗口**：池内无 healthy 候选时，只有剩余冷却 ≤ 窗口的账号才允许被兜底探测选中，更远的冷却号直接跳过（选号返回空，网关回 503 / 切域）——不再让每个请求都去打注定再吃 429 的深冷却号（那样只会把冷却越堆越厚）。非法值启动报错；空 / `0` / 负值回落 `30s` |
 | `pool.credit_floor` | `100` | **积分保底**：账号余额低于该值时，对**实测收费**模型（tier 2，账本 6h 内有效观测）不再参与选号——防止收费模型把余额打穿、连免费模型都 402 冷却到次日签到（最坏约 11.5 小时不可用）。tier 0（实测免费）/ tier 1（无观测）**不受限**：保底保的是「留余额给免费模型用」，且 tier 1 若拦会让账本过期 / 重启清零的触底号死锁在「学不回来」。含会话粘性路径（粘性号触底则解绑换号）。全池触底且全 tier 2 时选号返回空（网关回 503），**不放行**。签到回血越过 floor 即刻自动恢复。`0` = 关闭 |
 | `pool.cross_domain_fallback` | `false` | **裸模型名跨域回退**（issue #135）：开启后，请求 `model` 不带 `cn:` / `global:` 前缀时不再等价于 `cn:<模型>`——首选域（cn）选不到可用号（账号级冷却/熔断/在途占满，或该域账号对这个模型 11102 后被模型级负缓存避开）会自动改用另一域再选一次，客户端只写一个模型名即可跟随账号池切换。显式 `cn:` / `global:` 前缀**永不回退**（写哪个域就用哪个域）。跨域会消耗另一个域的额度，故默认关闭 |
+| `pool.latency_aware_enabled` | `false` | **延迟感知选号**：按候选 TTFB EWMA 相对中位数调整权重——慢号降权、快过期积分号豁免、无样本新号不受影响；`POST /panel/api/config` 保存热生效（当前面板配置表单未含开关控件，可改 config.json 或调配置 API），也可用 `WB2A_LATENCY_AWARE` 覆盖 |
 | `pool.breaker_threshold` | `3` | 连续失败触发熔断阈值 |
 | `pool.breaker_cooldown` | `30m` | 熔断基础退避时长 |
 | `pool.breaker_cooldown_max` | `6h` | 熔断指数退避封顶 |
@@ -446,7 +451,7 @@ curl -s http://localhost:7863/v1/search/messages \
 
 加载顺序：JSON 文件 → `WB2A_*` 环境变量（变量非空才覆盖）：
 
-`WB2A_LISTEN` · `WB2A_API_KEY` · `WB2A_AUTH_DIR` · `WB2A_STATE_FILE` · `WB2A_DNS`(逗号分隔多个) · `WB2A_MAX_BODY_MB` · `WB2A_SOFT_RATE`(duration) · `WB2A_SOFT_RATE_MAX`(duration) · `WB2A_TIMEOUT_SECONDS` · `WB2A_HEADER_TIMEOUT_SECONDS` · `WB2A_IDLE_TIMEOUT_SECONDS` · `WB2A_USER_AGENT` · `WB2A_SANITIZE_FINGERPRINTS`(bool) · `WB2A_PROMPT_MODE` · `WB2A_PROMPT_FILE`
+`WB2A_LISTEN` · `WB2A_API_KEY` · `WB2A_AUTH_DIR` · `WB2A_STATE_FILE` · `WB2A_DNS`(逗号分隔多个) · `WB2A_MAX_BODY_MB` · `WB2A_SOFT_RATE`(duration) · `WB2A_SOFT_RATE_MAX`(duration) · `WB2A_TIMEOUT_SECONDS` · `WB2A_HEADER_TIMEOUT_SECONDS` · `WB2A_IDLE_TIMEOUT_SECONDS` · `WB2A_USER_AGENT` · `WB2A_SANITIZE_FINGERPRINTS`(bool) · `WB2A_LATENCY_AWARE`(bool) · `WB2A_STRICT_ENTERPRISE_SESSION_GATE`(bool) · `WB2A_PROMPT_MODE` · `WB2A_PROMPT_FILE`
 
 ## 核心行为语义
 
@@ -459,17 +464,17 @@ curl -s http://localhost:7863/v1/search/messages \
 
 | 模式 | 语义 |
 |---|---|
-| `custom`（默认） | 出站前用网关自有提示词**替换**客户端 system / developer 消息（删除全部 system / developer，头部插入单条 system）；user / assistant / tool 消息逐字不动 |
+| `passthrough`（默认） | 透传客户端原始 system，不做改写；内容拦截时自动降级重试（见下节） |
+| `custom`（显式设置） | 出站前用网关自有提示词**替换**客户端 system / developer 消息（删除全部 system / developer，头部插入单条 system）；user / assistant / tool 消息逐字不动 |
 | `append` | 开头连续 system / developer 块之后**插入**一条网关自有 system，既有消息（含客户端项目规范/工具约定）逐字不动——两者并用；降级期退化为 replace（带指纹原文重试只会确定性再撞 400） |
-| `passthrough` | 透传客户端原始 system，不做改写 |
 
 内置默认提示词约 2KB（`internal/prompt/defaultprompt.md`，嵌入二进制）。`prompt.file` 指向自定义提示词文件（自定义人格 / 人设）即整体替换内置默认；**留空 = 内置默认**，路径非空但不可读 → **启动报错**（fail fast，不会静默回落到内置默认）。
 
 ### 内容拦截误报与降级重试
 
-`passthrough` 模式请求被上游内容策略拦截（HTTP 400 + `blocked by security policy` / `unapproved channel` / `illegal api invocation` 文案）时，判定为 system 指纹误报：**同请求内**换 Degraded 中性提示词重试一次；第二次仍被拦（用户内容本身触发审核）→ 走既有错误路径返回客户端，并如实报给调用方。
+`passthrough` / `append` 模式请求被上游内容策略拦截（HTTP 400 + `blocked by security policy` / `unapproved channel` / `illegal api invocation` 文案）时，判定为 system 指纹误报：**同请求内**换 Degraded 中性提示词重试一次（`append` 降级期内退化为替换）；第二次仍被拦（用户内容本身触发审核）→ 走既有错误路径返回客户端，并如实报给调用方。
 
-- 触发降级后持续到**次日 00:00 CST**（Asia/Shanghai）重置；降级期内 `passthrough` 请求直达中性提示词，不再先撞 400
+- 触发降级后持续到**次日 00:00 CST**（Asia/Shanghai）重置；降级期内 `passthrough` / `append` 请求直达中性提示词（`append` 退化为替换），不再先撞 400
 - 降级状态是**进程内存态**，重启清零
 - 内容问题非账号问题：`ErrContentBlocked` 不罚账号（无冷却 / 熔断 / 计错），由网关降级重试消化
 
@@ -515,14 +520,20 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 |---|---|---|---|
 | 余额不足 | HTTP 402 / body 含余额关键词 | 硬冷却到**次日 04:00**（本地时区） | 签到（09/21 点）余额恢复自动解冻 |
 | 频控 | HTTP 429 / 限流文案（不限状态码） | 软冷却 `soft_rate`（600s 起，连续触发指数退避，封顶 `soft_rate_max`）。**`code 6004`（模型级）带「将在 … 重置」时**冷却到上游重置墙钟并豁免切模型（见[常见问题](#429-code6004模型级限流的冷却语义)） | 到期自动恢复 / 成功清零退避 |
-| Session 失效 | body 含 `Offline user session not found` / `12153` | **连续 3 次**才永久禁用（一次 12153 多为临时抖动：网络 / 闪断 / refresh 竞态）；刷新成功 / 任意成功 / 手工复活清计数 | 人工重新登录（`login.sh`）或 `ReviveDisabled` 复活 |
+| Session 失效 | body 含 `Offline user session not found` / `12153` | **连续 3 次**才永久禁用（一次 12153 多为临时抖动：网络 / 闪断 / refresh 竞态）；刷新成功 / 任意成功 / 手工复活清计数 | 人工重新登录（`login.sh`）或 `Revive` 复活 |
+| 账号被限制 | 业务码 `11140` + `request illegal`（双条件，模型级 11140 限流不算） | 禁用当前号（需官方申诉）；**连坐闸**：60s 滑动窗内按域累计不同 UID 命中达阈值（小池即停），该域暂停换号并短暂退避（60s 起翻倍封顶 10m），退避期内 503 `account_restricted_cooldown` 快速失败不打上游 | 域退避到期自动解除；账号人工申诉后 `Revive` |
+| 后端无此模型 / 账号类型无权限 | `11102` / `11158` | `(账号, 模型)` 负缓存避让；`11102` TTL 从 **5m** 起翻倍（5m→10m→20m）封顶 **30m**，成功即清；某域健康号 >0 但对该模型全被负缓存锁住时，5m 节流触发一次陈旧 `11102` 自愈清理（只清该域未被本请求试过的 11102，不动 6004/11158） | 成功自动清 / TTL 到期 / 自愈 / 复活 |
 | 上游 404 | HTTP 404 | 软冷却固定 60s（不随 `soft_rate`、不单独退避） | 到期自动恢复 |
 | 服务端错误 | HTTP ≥500 | 喂连续失败计数，达阈值熔断 | 熔断到期 / 成功清零 |
-| 请求体解析失败 | HTTP 400 + `Unmarshal chat params failed` / code `11101` | **不罚账号，但仍轮转**（客户端畸形 JSON，换号照样 400） | 即时 |
-| 内容拦截 | HTTP 400 + 审核文案 | **不罚账号**，`passthrough` 模式走降级重试 | 即时 |
-| 客户端错误 | 其余 4xx / 业务 `code≠0` | 不处罚，换号重试 | 即时 |
+| 请求级参数/长度错误 | `11115`（prompt 过长）/ `11101`（解析失败）/ `11133`（参数拒绝）/ 图片格式无效 / `6021`（queue.full） | **不罚账号、不换号**，立即透传上游原文（分别 400 或 503） | 即时 |
+| 内容拦截 | HTTP 400 + 审核文案 | **不罚账号**，`passthrough` / `append` 模式走降级 Degraded 重试 | 即时 |
+| 客户端错误 | 其余 4xx / 业务 `code≠0` | 不即时冷却，换号重试（计入 `degrade_threshold` 连败降权） | 连败降权到期 / 成功清零 / 复活 |
 
-请求体解析失败（`11101`）与内容拦截一样**不罚账号**：问题在请求内容而非账号健康。网关不做请求体截断与预拦截，`11101` 均为客户端发来的畸形 JSON。
+请求体解析失败（`11101`）与内容拦截一样**不罚账号**：问题在请求内容而非账号健康（默认 `server.max_body_mb=0` 不做请求体预拦截）。
+
+**Token 懒刷新失败保护**（chat 与 search 同口径）：`RefreshToken` 遇非 `12153` 错误（auth 接口 429 / 5xx / 网络超时）**不喂聊天熔断或连败降权**，仅用 `CooldownAuthOnly` 对当前号做短软冷却（下限 60s，且不擦除已有 6004/11102 模型冷却、不覆盖有效 `CoolHard`、不缩短更长冷却）；遇 429 / Retry-After 拉起 60s~10m 进程级刷新退避闸，闸内 token 未过期的号直接用现有 token 请求。12153 仍禁用当前号；搜索 refresh 失败统一对外 503 不透出上游 auth 原文。
+
+**定时保活保护**（22 点定时 + 面板手动「全部保活」）：保活失败不写聊天冷却；遇 429 立即熔断本轮不再打剩余号；自动排程账号间 2s~5s 随机间隔、手动 300ms 间隔（支持 ctx 取消）；自动排程防重入跳过、面板按钮防连点。
 
 **熔断器**：所有冷却入口与 5xx 共用唯一连续失败计数器 `fails`；累计达 `breaker_threshold`（默认 3）触发熔断，退避 `breaker_cooldown × 2^retryCount`，封顶 `6h`；成功清零。
 
@@ -597,7 +608,7 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 | `POST /billing/meter/compensation-status`（补偿状态查询） | 网关**在门控处一并跳过**（与 claim-compensation 同属无补偿体系的调用） |
 | `GET /activity/growth/*`（连登 / 旅行 / 热力图 / 抽奖）与 `GET /v2/activity/growth/tasks`（成长任务） | `403`「growth system is only available for personal users」 |
 
-因此网关对企业号**不发起**这五类调用（签到 / 活跃上报 / 猫猫旅行 / 夜猫子 / 连登管家），面板也不渲染「签到」「任务」按钮（只留「额度」）。判定（`auth.Auth.IsEnterprise()`）与既有 `IsGlobal()`（D4 门控）在**同一批引用处并列书写**，`upstream` 侧零改动。
+因此网关对企业号**不发起**这五类调用（签到 / 活跃上报 / 猫猫旅行 / 夜猫子 / 连登管家），面板也不渲染「签到」「任务」按钮（只留「额度」）。判定（`auth.Auth.IsEnterprise()`）与既有 `IsGlobal()` 门控并列书写（注意：签到本身对 `global` 个人号开放，`global` 仍跳过猫猫旅行 / 夜猫子 / 连登管家 / 补偿 / 成长任务队列等）。
 
 **企业版照常的能力**：选号派发、保活（token 刷新仍必需——不刷新同样会过期失效）、额度查询。
 
@@ -766,10 +777,10 @@ http://127.0.0.1:7863/panel/
 来源信息比 token 计数敏感（IP 属个人信息），因此由 `logging.request_client_info` 控制，**缺省开启、热生效、面板「配置 → 日志」可关**；关闭后归档与面板都不再出现来源字段（老归档里没有该字段的条目显示 `—`）。
 
 **配置热生效**：保存配置后，`api_key`、`cooldown.soft_rate`、`features.sanitize_blacklist_fingerprints`、
-`models.hidden`、`logging.request_client_info`、`pool.*`（熔断/在途/权重，含 cross_domain_fallback）、`schedule.*`（时点/开关/余额刷新间隔）**立即生效，无需重启**；
-涉及进程装配期依赖的字段（`listen`、`auth_dir`、`state_file`、`upstream.*`、`upstash.*`、`session_sticky.ttl`、`realm_fallback.*`）
+`features.sanitize_extra_features` / `features.sanitize_extra_rewrites`、`features.strict_enterprise_session_gate`、`models.hidden`、`logging.request_client_info`、`pool.*`（熔断/在途/权重，含 cross_domain_fallback / latency_aware_enabled）、`schedule.*`（时点/开关/余额刷新间隔）**立即生效，无需重启**；
+涉及进程装配期依赖的字段（`listen`、`auth_dir`、`state_file`、`upstream.*`、`upstash.*`、`session_sticky.ttl`、`realm_fallback.*`、`prompt.mode`、`prompt.file`）
 保存后会提示"需重启进程生效"。配置写入采用「深合并且原子替换」：只更新面板表单覆盖的键，
-用户手写的未知键与其余字段原样保留。
+用户手写的未知键与其余字段原样保留。额外净化规则在写盘前先校验正则合法性：非法正则直接拒绝保存（不落盘，也不影响线上正在生效的旧规则）。
 
 ### 面板接口（`/panel/api/*`）
 
@@ -796,7 +807,7 @@ http://127.0.0.1:7863/panel/
 
 | 端点 | 鉴权 | 说明 |
 |---|---|---|
-| `POST /v1/chat/completions` | Bearer（`api_key` 非空时） | OpenAI 兼容补全；流式/非流式；请求体上限 8 MiB |
+| `POST /v1/chat/completions` | Bearer（`api_key` 非空时） | OpenAI 兼容补全；流式/非流式；请求体默认不限（`server.max_body_mb>0` 时超限 413） |
 | `GET /v1/models` | Bearer（`api_key` 非空时） | 模型列表（纯动态拉取，缓存 1h；失败返回空列表 + 5min 负缓存）；每模型带 `context_length`/`max_output_tokens`（四级查找链：上游目录 → 内置知识表 → model.json 缓存 → models.dev）、`reasoning_supported_efforts`/`reasoning_default_effort` 思考档位及描述/标签/倍率等全字段（上游有返回时） |
 | `GET /status` | Bearer（`api_key` 非空时） | 账号状态汇总 + 每账号详情（积分/冷却/熔断/在途/粘性）+ `model_locks`（按「域 + 模型」聚合的限流视图：可选 / 总数、锁定账号数、`state`、最早解锁与全池解锁时间、限流原因；无锁定为空） |
 | `GET /healthz` | 无 | 健康检查：有 healthy 且未占满账号返回 200，否则 503；响应带身份标识（见下） |
@@ -975,9 +986,10 @@ python3 scripts/probe_max_tokens.py   --base http://127.0.0.1:7863/v1 --key sk-x
 
 ### 多图会话请求体超限怎么办？
 
-网关**不再设请求体上限**（`server.max_body_mb` 已移除，对齐上游）：任意大小的请求体都会完整读入并转发上游，超限类问题由上游自然返回错误——其响应信息量更大（能看到上游的真实策略），网关不再以 413 提前拦截。
+默认 `server.max_body_mb=0` **不设网关侧上限**、由上游自然裁定：任意大小的请求体都会完整读入并转发上游，多图/长上下文 base64 会话不会撞网关默认 413；超限类问题由上游自然返回错误——其响应信息量更大（能看到上游的真实策略）。
 
-- 多图/长上下文会话（历史图片每轮以 base64 重发，编码再膨胀约 37%）不会再撞网关侧 413
+- 多图/长上下文会话（历史图片每轮以 base64 重发，编码再膨胀约 37%）在默认配置下不会撞网关侧 413
+- 若运维希望网关层做内存护栏，可设 `server.max_body_mb`（或 `WB2A_MAX_BODY_MB`）开启 413 预拦截（超限返回 413 `request_too_large`，不罚号、不打上游）
 - 若上游真的返回 413/超限错误，网关按既有错误分类链路如实透传（不打码、不罚号——超限是请求侧问题）
 - 客户端中途断流导致的半截 body 在读入阶段即报 `400 invalid_request`，不会把截断 JSON 喂给上游（issue #41 语义保留在读错误路径）
 
@@ -1006,7 +1018,7 @@ sudo chown -R 10001:10001 ./auths ./data ./config.json
 
 ### 系统提示词被内容策略误杀怎么办？
 
-默认 `prompt.mode=custom` 已用网关自有提示词替换客户端 system，从源头消除大部分误报；用户 / assistant 消息中的指纹串由 `features.sanitize_blacklist_fingerprints` 清洗，两层叠加。`passthrough` 模式下首遇拦截会自动换 Degraded 中性提示词同请求重试一次。
+默认 `prompt.mode=passthrough` 透传客户端原始 system（内容由用户侧客户端自带，网关另有关键词指纹清洗兜底；拦截时自动降级重试）；用户 / assistant 消息中的指纹串由 `features.sanitize_blacklist_fingerprints` 清洗（也可用 `features.sanitize_extra_features` / `features.sanitize_extra_rewrites` 追加热扩展规则）。如需强制替换为网关自有提示词，可显式设 `prompt.mode=custom`（或用 `append` 追加）；`passthrough` 模式下首遇拦截会自动换 Degraded 中性提示词同请求重试一次。
 
 ### 如何让官网「使用端」列显示为 WorkBuddy？
 
@@ -1016,8 +1028,8 @@ sudo chown -R 10001:10001 ./auths ./data ./config.json
 
 | 断言 | 出处 |
 |---|---|
-| `prompt.mode` 默认 `custom` | `cmd/server/config.go:148` |
-| 请求体无网关侧上限（max_body_mb 已移除） | `internal/server/handler.go` chatCompletions 读 body 段 |
+| `prompt.mode` 默认 `passthrough` | `cmd/server/config.go:371`、`:757`（空值回落） |
+| 请求体默认无网关侧上限（`server.max_body_mb` 可选护栏，默认 0 关闭） | `internal/server/handler.go` chatCompletions 读 body 段 |
 | 出站强制 `stream:true` | `internal/upstream/payload.go:28` |
 | DeepSeek 思维链注入（`thinking.type=enabled`） | `internal/upstream/thinking.go:110` |
 | 默认 `reasoning_effort` 档位 = `high` | `internal/upstream/thinking.go:32` |
