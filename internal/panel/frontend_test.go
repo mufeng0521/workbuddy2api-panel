@@ -2,6 +2,7 @@ package panel
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -1522,3 +1523,369 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
+// TestAppJSQREncodeRealAuthURLs 真实登录 authUrl（CN ~71 字节 / global ~74 字节）
+// 必须能被精简 QR 编码器（V1–V5）正常编码成 SVG——这是添加账号弹窗扫码的前提。
+func TestAppJSQREncodeRealAuthURLs(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; QR encode test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('const QR_EXP');
+const end = src.indexOf('/* ── 开学季券码查询');
+if (start < 0 || end < 0 || end < start) throw new Error('QR encoder region not found');
+const ctx = { TextEncoder, Math, Array, Object, Error, String, Number };
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(start, end) + '\nthis.qrMatrix=qrMatrix; this.qrSVG=qrSVG;', ctx);
+const urls = [
+  'https://copilot.tencent.com/login?platform=CLI&state=248890d9-bb26-4131-87a7-4ec74d472344',
+  'https://www.workbuddy.ai/login?platform=CLI&state=248890d9-bb26-4131-87a7-4ec74d472344',
+];
+process.stdout.write(JSON.stringify({
+  ok: urls.map(u => {
+    const svg = ctx.qrSVG(ctx.qrMatrix(u), 220);
+    return svg.includes('<svg') && svg.includes('<rect') && svg.includes('width="220"');
+  }),
+  lens: urls.map(u => u.length),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "qr-authurl-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("QR encode node test failed: %v\n%s", err, out)
+	}
+	var got struct {
+		OK   []bool `json:"ok"`
+		Lens []int  `json:"lens"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil {
+		t.Fatalf("QR encode output=%s decode: %v", out, err)
+	}
+	if len(got.OK) != 2 || !got.OK[0] || !got.OK[1] {
+		t.Fatalf("真实 authUrl 二维码编码失败: %s", out)
+	}
+	for i, n := range got.Lens {
+		if n > 106 {
+			t.Fatalf("测试 authUrl[%d] 长度 %d 超过 V5 容量 106", i, n)
+		}
+	}
+}
+
+// TestAppJSAddAccountQRCode 添加账号弹窗：startAddLogin 拿到授权链接后渲染二维码，
+// 按 realm 切换提示文案；超长链接编码失败时降级隐藏二维码容器且不抛异常。
+func TestAppJSAddAccountQRCode(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; add account QR test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const qrStart = src.indexOf('const QR_EXP');
+const qrEnd = src.indexOf('/* ── 开学季券码查询');
+const addStart = src.indexOf('function startAddLogin()');
+const addEnd = src.indexOf('function stopPoll()');
+if ([qrStart, qrEnd, addStart, addEnd].some(v => v < 0) || qrEnd < qrStart || addEnd < addStart) {
+  throw new Error('QR/startAddLogin region not found');
+}
+const nodes = {};
+const mk = id => (nodes[id] = { hidden: true, disabled: false, textContent: '', innerHTML: '' });
+['btnStartLogin', 'addLoad', 'addErr', 'addUrl', 'addPick', 'addReady', 'btnCopyUrl', 'btnOpenUrl',
+ 'addQr', 'addQrBox', 'addQrTip', 'addVeil'].forEach(mk);
+nodes.addVeil.classList = { contains: () => true, add() {}, remove() {} };
+let nextResp = {
+  url: 'https://copilot.tencent.com/login?platform=CLI&state=248890d9-bb26-4131-87a7-4ec74d472344',
+  state: 'st-cn',
+  realm: 'cn',
+};
+const ctx = {
+  TextEncoder, Math, Array, Object, Error, String, Number, Promise, JSON,
+  document: { querySelector: () => ({ value: 'cn' }) },
+  $: id => nodes[id] || mk(id),
+  api: () => Promise.resolve(nextResp),
+  setInterval: () => 1,
+  clearInterval: () => {},
+  pollLogin: () => {},
+};
+vm.createContext(ctx);
+vm.runInContext(
+  "'use strict';\nlet loginState = null, loginTimer = null;\n" +
+  src.slice(qrStart, qrEnd) + src.slice(addStart, addEnd) +
+  '\nthis.startAddLogin = startAddLogin;',
+  ctx
+);
+const settle = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise(r => setImmediate(r));
+};
+(async () => {
+  ctx.startAddLogin();
+  await settle();
+  const cn = {
+    tip: nodes.addQrTip.textContent,
+    qrShown: nodes.addQrBox.hidden === false,
+    hasSvg: nodes.addQr.innerHTML.includes('<svg'),
+  };
+
+  nextResp = {
+    url: 'https://www.workbuddy.ai/login?platform=CLI&state=248890d9-bb26-4131-87a7-4ec74d472344',
+    state: 'st-global',
+    realm: 'global',
+  };
+  ctx.startAddLogin();
+  await settle();
+  const global = {
+    tip: nodes.addQrTip.textContent,
+    qrShown: nodes.addQrBox.hidden === false,
+    hasSvg: nodes.addQr.innerHTML.includes('<svg'),
+  };
+
+  nextResp = {
+    url: 'https://www.workbuddy.ai/login?platform=CLI&state=' + 'x'.repeat(500),
+    state: 'st-overlong',
+    realm: 'global',
+  };
+  ctx.startAddLogin();
+  await settle();
+  const overlong = {
+    qrShown: nodes.addQrBox.hidden === false,
+    qrEmpty: nodes.addQr.innerHTML === '',
+  };
+
+  process.stdout.write(JSON.stringify({ cn, global, overlong }));
+})().catch(e => {
+  console.error(e && e.stack ? e.stack : e);
+  process.exit(1);
+});`
+	f, err := os.CreateTemp(t.TempDir(), "add-qr-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("add account QR node test failed: %v\n%s", err, out)
+	}
+	var got struct {
+		CN struct {
+			Tip     string `json:"tip"`
+			QRShown bool   `json:"qrShown"`
+			HasSvg  bool   `json:"hasSvg"`
+		} `json:"cn"`
+		Global struct {
+			Tip     string `json:"tip"`
+			QRShown bool   `json:"qrShown"`
+			HasSvg  bool   `json:"hasSvg"`
+		} `json:"global"`
+		Overlong struct {
+			QRShown bool `json:"qrShown"`
+			QREmpty bool `json:"qrEmpty"`
+		} `json:"overlong"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil {
+		t.Fatalf("add account QR output=%s decode: %v", out, err)
+	}
+	if !got.CN.QRShown || !got.CN.HasSvg || got.CN.Tip != "微信 / 企业微信扫码授权，或打开下方链接" {
+		t.Fatalf("CN 二维码渲染不符: %+v", got.CN)
+	}
+	if !got.Global.QRShown || !got.Global.HasSvg || got.Global.Tip != "手机扫码或在手机浏览器打开链接登录（邮箱/验证码/SSO）" {
+		t.Fatalf("global 二维码渲染不符: %+v", got.Global)
+	}
+	if got.Overlong.QRShown || !got.Overlong.QREmpty {
+		t.Fatalf("超长链接应降级隐藏二维码容器: %+v", got.Overlong)
+	}
+}
+
+// TestAppJSStartAddLoginAfterCloseNoPoll 弹窗已关闭（addVeil 无 on）时，迟到的
+// login/start 响应不得设置 loginState、不得重启轮询定时器，也不得渲染二维码。
+func TestAppJSStartAddLoginAfterCloseNoPoll(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; startAddLogin close test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const addStart = src.indexOf('function startAddLogin()');
+const addEnd = src.indexOf('function stopPoll()');
+if (addStart < 0 || addEnd < 0 || addEnd < addStart) throw new Error('startAddLogin region not found');
+const nodes = {};
+const mk = id => (nodes[id] = { hidden: true, disabled: false, textContent: '', innerHTML: '' });
+['btnStartLogin', 'addLoad', 'addErr', 'addUrl', 'addPick', 'addReady', 'btnCopyUrl', 'btnOpenUrl',
+ 'addQr', 'addQrBox', 'addQrTip', 'addVeil'].forEach(mk);
+nodes.addVeil.classList = { contains: () => false, add() {}, remove() {} };
+let intervalCalls = 0;
+const ctx = {
+  Math, Array, Object, Error, String, Number, Promise, JSON,
+  document: { querySelector: () => ({ value: 'cn' }) },
+  $: id => nodes[id] || mk(id),
+  api: () => Promise.resolve({
+    url: 'https://copilot.tencent.com/login?platform=CLI&state=248890d9-bb26-4131-87a7-4ec74d472344',
+    state: 'st-closed',
+    realm: 'cn',
+  }),
+  setInterval: () => { intervalCalls++; return 1; },
+  clearInterval: () => {},
+  pollLogin: () => {},
+  qrMatrix: () => [[true]],
+  qrSVG: () => '<svg></svg>',
+};
+vm.createContext(ctx);
+vm.runInContext(
+  "'use strict';\nlet loginState = null, loginTimer = null;\n" +
+  src.slice(addStart, addEnd) +
+  '\nthis.startAddLogin = startAddLogin; this.getLoginState = () => loginState; this.getLoginTimer = () => loginTimer;',
+  ctx
+);
+const settle = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise(r => setImmediate(r));
+};
+(async () => {
+  ctx.startAddLogin();
+  await settle();
+  process.stdout.write(JSON.stringify({
+    intervals: intervalCalls,
+    stateIsNull: ctx.getLoginState() === null,
+    timerIsNull: ctx.getLoginTimer() === null,
+  }));
+})().catch(e => {
+  console.error(e && e.stack ? e.stack : e);
+  process.exit(1);
+});`
+	f, err := os.CreateTemp(t.TempDir(), "add-closed-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("startAddLogin closed dialog node test failed: %v\n%s", err, out)
+	}
+	var got struct {
+		Intervals   int  `json:"intervals"`
+		StateIsNull bool `json:"stateIsNull"`
+		TimerIsNull bool `json:"timerIsNull"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil {
+		t.Fatalf("startAddLogin closed output=%s decode: %v", out, err)
+	}
+	if got.Intervals != 0 || !got.StateIsNull || !got.TimerIsNull {
+		t.Fatalf("弹窗关闭后迟到响应不应启动轮询或写入 loginState: %+v", got)
+	}
+}
+
+// TestAppJSPollLoginStaleResponseGuard pollLogin 迟到响应保护：请求在途时
+// loginState 被切到新一轮或弹窗已关闭，旧响应/旧报错不得污染新弹窗或触发关闭定时器。
+func TestAppJSPollLoginStaleResponseGuard(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; pollLogin stale guard test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('async function pollLogin()');
+const end = src.indexOf('function closeAdd()');
+if (start < 0 || end < 0 || end < start) throw new Error('pollLogin region not found');
+const nodes = {};
+const mk = id => (nodes[id] = { hidden: true, textContent: '', innerHTML: '' });
+['addReady', 'addDone', 'addErr', 'addVeil'].forEach(mk);
+let veilOn = true;
+nodes.addVeil.classList = { contains: () => veilOn, add() {}, remove() {} };
+let pendingResolve = null;
+const ctx = {
+  Math, Array, Object, Error, String, Number, Promise, JSON, encodeURIComponent,
+  $: id => nodes[id] || mk(id),
+  api: () => new Promise(res => { pendingResolve = res; }),
+  clearInterval: () => {},
+  closeAdd: () => {},
+  loadOverview: () => {},
+};
+vm.createContext(ctx);
+vm.runInContext(
+  "'use strict';\n" +
+  "let loginState = null, loginTimer = null, stopPollCalls = 0, timeoutCalls = 0;\n" +
+  "function stopPoll(){ stopPollCalls++; loginTimer = null; }\n" +
+  "function setTimeout(){ timeoutCalls++; return 1; }\n" +
+  src.slice(start, end) +
+  '\nthis.pollLogin = pollLogin; this.setLoginState = s => { loginState = s; };' +
+  ' this.getCounts = () => ({timeoutCalls, stopPollCalls});',
+  ctx
+);
+const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
+(async () => {
+  // 场景 A：请求在途时 loginState 被切换为新一轮（新弹窗/新会话）。
+  ctx.setLoginState('old-state');
+  const p1 = ctx.pollLogin();
+  ctx.setLoginState('new-state');
+  pendingResolve({ done: true, uid: 'u1', nickname: 'n' });
+  await p1;
+  await settle();
+  const stale = { doneHidden: nodes.addDone.hidden, counts: ctx.getCounts() };
+
+  // 场景 B：请求在途时弹窗被关闭（addVeil 不再有 on）。
+  nodes.addDone.hidden = true;
+  nodes.addReady.hidden = false;
+  ctx.setLoginState('s2');
+  veilOn = false;
+  const p2 = ctx.pollLogin();
+  pendingResolve({ done: true, uid: 'u2', nickname: 'n2' });
+  await p2;
+  await settle();
+  const closed = { doneHidden: nodes.addDone.hidden, counts: ctx.getCounts() };
+
+  process.stdout.write(JSON.stringify({ stale, closed }));
+})().catch(e => {
+  console.error(e && e.stack ? e.stack : e);
+  process.exit(1);
+});`
+	f, err := os.CreateTemp(t.TempDir(), "poll-stale-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("pollLogin stale guard node test failed: %v\n%s", err, out)
+	}
+	type counts struct {
+		TimeoutCalls  int `json:"timeoutCalls"`
+		StopPollCalls int `json:"stopPollCalls"`
+	}
+	type scenario struct {
+		DoneHidden bool   `json:"doneHidden"`
+		Counts     counts `json:"counts"`
+	}
+	var got struct {
+		Stale  scenario `json:"stale"`
+		Closed scenario `json:"closed"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil {
+		t.Fatalf("pollLogin stale output=%s decode: %v", out, err)
+	}
+	for name, sc := range map[string]scenario{"stale": got.Stale, "closed": got.Closed} {
+		if !sc.DoneHidden || sc.Counts.TimeoutCalls != 0 || sc.Counts.StopPollCalls != 0 {
+			t.Fatalf("%s 场景迟到响应不应写弹窗/关弹窗: %+v", name, sc)
+		}
+	}
+}

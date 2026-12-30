@@ -42,6 +42,14 @@ type Config struct {
 	// CheckinDisabled 显式关闭签到排程（对应 config 的 schedule.checkin_enabled=false）。
 	// 禁用后不再有任何签到时点。旅行不再搭签到便车（已剥离为独立排程）。
 	CheckinDisabled bool
+	// CheckinRandomEnabled 每日上午随机签到开关（schedule.checkin_random_enabled）。
+	// true = 每日北京时间 08:00–09:30 每号独立随机签到 + 09:30–10:00 失败补试一次，
+	// 整点 checkin_hours 不再排程（避免双跑）；false = 回退 checkin_hours 整点签到。
+	// 零值 false 保持旧整点行为（既有测试零改动）；cmd/server 的 config 默认 true。
+	CheckinRandomEnabled bool
+	// CheckinStateFile 上午随机签到状态文件路径（checkin-random.json）；
+	// 空字符串 = 只存内存不落盘（单测用）。
+	CheckinStateFile string
 	// TravelDisabled 显式关闭猫猫旅行排程（schedule.travel_enabled=false）。
 	TravelDisabled bool
 	// ActivityDisabled 显式关闭活跃上报排程（schedule.activity_enabled=false）。
@@ -95,6 +103,10 @@ type Scheduler struct {
 	// 手动 RunKeepaliveNow 阻塞等待当前轮结束后再跑（不丢操作、不并发叠加）。
 	keepaliveMu sync.Mutex
 
+	// streakMu 串行化连登管家（RunStreakBonusNow）：手动/随机调度/配置重载可能并发触发，
+	// 防止同时兑换/抽奖/用补签卡造成重复扣减。
+	streakMu sync.Mutex
+
 	// keepaliveGapFn / keepaliveManualGapFn 保活账号间间隔（实例字段，测试可置 0）：
 	// 自动排程默认 2s~5s 随机抖动，手动触发默认 300ms 温和间隔。
 	keepaliveGapFn       func() time.Duration
@@ -120,6 +132,10 @@ type Scheduler struct {
 	// 供面板「到期提醒」标注数据年龄：卡片展示的是这份快照，必须让年龄可读，
 	// 否则界面 5 秒轮询会让人误以为数据也是 5 秒级新鲜。
 	lastBalanceRefresh atomic.Int64
+
+	// randomCheckin 上午随机签到 + 新增个人号立即尝试调度器（StartRandomCheckin 启动，
+	// 与 Run 的整点排程解耦；见 checkin_random.go）。
+	randomCheckin randomCheckinScheduler
 }
 
 // New 构建。
@@ -139,7 +155,7 @@ func New(cfg Config) *Scheduler {
 	if len(cfg.BlackcatHours) == 0 {
 		cfg.BlackcatHours = []int{23}
 	}
-	return &Scheduler{
+	s := &Scheduler{
 		cfg:                  cfg,
 		adoptTried:           make(map[string]string),
 		rearmSchedule:        make(chan struct{}, 1),
@@ -148,6 +164,46 @@ func New(cfg Config) *Scheduler {
 		keepaliveGapFn:       defaultKeepaliveAutoGap,
 		keepaliveManualGapFn: func() time.Duration { return keepaliveManualGapDefault },
 	}
+	s.randomCheckin.initLocked()
+	return s
+}
+
+// checkinFlags 一次性快照签到相关开关（schedMu 保护）。
+func (s *Scheduler) checkinFlags() (disabled, randomOn, includeDisabled bool) {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return s.cfg.CheckinDisabled, s.cfg.CheckinRandomEnabled, s.cfg.IncludeDisabledInTasks
+}
+
+// checkinRandomEnabled 只读返回当前上午随机签到开关（热更新安全）。
+func (s *Scheduler) checkinRandomEnabled() bool {
+	_, randomOn, _ := s.checkinFlags()
+	return randomOn
+}
+
+// SetCheckinRandomEnabled 热更新上午随机签到开关（面板保存配置时调用）：
+// 切换后通知 Run 重排整点槽位（开启时移除 taskCheckin，关闭时恢复）。
+func (s *Scheduler) SetCheckinRandomEnabled(v bool) {
+	s.schedMu.Lock()
+	s.cfg.CheckinRandomEnabled = v
+	s.schedMu.Unlock()
+	poke(s.rearmSchedule)
+}
+
+// TryBeginAccountCheckin 尝试占用账号的签到在途名额（供面板手动签到与随机调度互斥）。
+func (s *Scheduler) TryBeginAccountCheckin(uid string) bool {
+	if s == nil {
+		return false
+	}
+	return s.randomCheckin.tryBeginAccountCheckin(uid)
+}
+
+// EndAccountCheckin 释放账号的签到在途名额。
+func (s *Scheduler) EndAccountCheckin(uid string) {
+	if s == nil {
+		return
+	}
+	s.randomCheckin.endAccountCheckin(uid)
 }
 
 // ExpiringSoonWindow 返回当前快过期路由窗口（读取时与热配置写在 schedMu 下同步）。
@@ -304,6 +360,7 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 	checkinHours, keepaliveHours, blackcatHours := s.cfg.CheckinHours, s.cfg.KeepaliveHours, s.cfg.BlackcatHours
 	travelHours, activityHours := s.cfg.TravelHours, s.cfg.ActivityHours
 	checkinOff, keepaliveOff, blackcatOff := s.cfg.CheckinDisabled, s.cfg.KeepaliveDisabled, s.cfg.BlackcatDisabled
+	checkinRandomOn := s.cfg.CheckinRandomEnabled
 	growthHours, growthOff := s.cfg.GrowthHours, s.cfg.GrowthDisabled
 	travelOff, activityOff := s.cfg.TravelDisabled, s.cfg.ActivityDisabled
 	s.schedMu.Unlock()
@@ -313,7 +370,7 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 		kind taskKind
 	}
 	var slots []slot
-	if !checkinOff {
+	if !checkinOff && !checkinRandomOn {
 		slots = append(slots, slot{nextFire(now, checkinHours), taskCheckin})
 	}
 	if !travelOff {
@@ -530,47 +587,62 @@ func (s *Scheduler) RunCheckinNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		// 国际版（realm=global）账号照常签到：实测上游每日签到接口
-		// /billing/meter/daily-checkin（404 回退 /v2/...）可用，面板单号签到亦不跳过 global。
-		// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
-		// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——
-		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
-		// credit_floor 判定与面板额度展示的唯一数据源）。
-		if !a.IsEnterprise() {
-			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
-				// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
-				if upstream.IsAlreadyCheckin(err) {
-					s.cfg.Pool.NoteCheckinDone(st.UID)
-					log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
+		func() {
+			// 国际版（realm=global）账号照常签到：实测上游每日签到接口
+			// /billing/meter/daily-checkin（404 回退 /v2/...）可用，面板单号签到亦不跳过 global。
+			// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
+			// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——
+			// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
+			// credit_floor 判定与面板额度展示的唯一数据源）。
+			if !a.IsEnterprise() {
+				if !s.randomCheckin.tryBeginAccountCheckin(st.UID) {
+					// 随机调度/立即尝试/上一轮手动正在签这个号：跳过本次 DailyCheckin，
+					// 但下方余额查询解冻照常执行。
+					log.Printf("checkin %s: 该账号正在签到中，跳过本次签到（仅刷新余额）", logfmt.Label(st.UID, st.Nickname))
 				} else {
-					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+					defer s.randomCheckin.endAccountCheckin(st.UID)
+					// 请求日在北京时间日界内固定记录：23:59:59 发出、00:00:05 返回的
+					// 请求不会把新一天误标已签。
+					reqDay := pool.CheckinDayNow()
+					if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+						// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
+						if upstream.IsAlreadyCheckin(err) {
+							s.cfg.Pool.NoteCheckinDoneOn(st.UID, reqDay)
+							s.randomCheckin.markCheckinSuccess(s, st.UID, reqDay, "今天已签到（幂等）")
+							log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
+						} else {
+							log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+						}
+						// 其余业务错误也继续走余额查询
+					} else {
+						// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在
+						// 重复触发时出现），成功也落一行。
+						s.cfg.Pool.NoteCheckinDoneOn(st.UID, reqDay)
+						s.randomCheckin.markCheckinSuccess(s, st.UID, reqDay, "签到成功")
+						log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
+					}
 				}
-				// 其余业务错误也继续走余额查询
-			} else {
-				// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在
-				// 重复触发时出现），成功也落一行。
-				s.cfg.Pool.NoteCheckinDone(st.UID)
-				log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
 			}
-		}
-		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次与
-		// 按自然日聚合的全部批次（首页快照与「检查」共用同一口径）。
-		remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
-		if err != nil {
-			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			continue
-		}
-		s.cfg.Pool.ReenableIfCredits(st.UID, remain, total)
-		s.cfg.Pool.SetCreditsSnapshot(st.UID, pool.CreditsSnapshot{
-			Remain:            remain,
-			Total:             total,
-			Expiring:          expiring,
-			EarliestAt:        earliestAt,
-			EarliestRemaining: earliestRemaining,
-			ExpiryBuckets:     poolExpiryBuckets(buckets),
-		})
+			// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次与
+			// 按自然日聚合的全部批次（首页快照与「检查」共用同一口径）。
+			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
+			if err != nil {
+				log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+				return
+			}
+			s.cfg.Pool.ReenableIfCredits(st.UID, remain, total)
+			s.cfg.Pool.SetCreditsSnapshot(st.UID, pool.CreditsSnapshot{
+				Remain:            remain,
+				Total:             total,
+				Expiring:          expiring,
+				EarliestAt:        earliestAt,
+				EarliestRemaining: earliestRemaining,
+				ExpiryBuckets:     poolExpiryBuckets(buckets),
+			})
+		}()
 	}
 	s.RunStreakBonusNow()
+	s.randomCheckin.markStreakDoneToday(s)
 }
 
 // RunActivityNow 立即对池内所有可用账号执行一次对话活跃上报。

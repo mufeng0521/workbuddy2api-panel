@@ -392,6 +392,38 @@ func TestScheduleEnabledByDefault(t *testing.T) {
 	if len(c.Schedule.ActivityHours) != 1 || c.Schedule.ActivityHours[0] != 10 {
 		t.Errorf("activity_hours=%v want [10]", c.Schedule.ActivityHours)
 	}
+	if !c.Schedule.CheckinRandomEnabled {
+		t.Error("checkin_random_enabled must default true")
+	}
+	if len(c.Schedule.CheckinHours) != 1 || c.Schedule.CheckinHours[0] != 9 {
+		t.Errorf("checkin_hours=%v want [9]", c.Schedule.CheckinHours)
+	}
+}
+
+// TestScheduleCheckinRandomEnabled 上午随机签到开关：默认 true；显式 false 回退整点模式；
+// 键缺席/为 null 时保留默认 true（与既有 *_enabled 开关同口径）。
+func TestScheduleCheckinRandomEnabled(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"schedule":{"checkin_random_enabled":false}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Schedule.CheckinRandomEnabled {
+		t.Error("explicit false must disable checkin_random_enabled")
+	}
+	c2, err := ParseConfig([]byte(`{"schedule":{"checkin_random_enabled":null}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c2.Schedule.CheckinRandomEnabled {
+		t.Error("null checkin_random_enabled must keep default true")
+	}
+	c3, err := ParseConfig([]byte(`{"schedule":{"checkin_random_enabled":true,"checkin_hours":[8]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c3.Schedule.CheckinRandomEnabled || len(c3.Schedule.CheckinHours) != 1 || c3.Schedule.CheckinHours[0] != 8 {
+		t.Errorf("explicit random config not preserved: %+v", c3.Schedule)
+	}
 }
 
 // TestScheduleLegacyConfigKeepsRunning 老 config（只写签到/保活小时数组，无新键）加载后仍是启用态，
@@ -436,8 +468,8 @@ func TestScheduleExplicitDisable(t *testing.T) {
 		t.Errorf("want both disabled: %+v", c.Schedule)
 	}
 	// 小时数组仍回落默认值（禁用与默认值互不干扰：重新启用无需补配小时）。
-	if len(c.Schedule.CheckinHours) != 2 || c.Schedule.CheckinHours[0] != 9 || c.Schedule.CheckinHours[1] != 21 {
-		t.Errorf("checkin_hours=%v want default [9 21] even when disabled", c.Schedule.CheckinHours)
+	if len(c.Schedule.CheckinHours) != 1 || c.Schedule.CheckinHours[0] != 9 {
+		t.Errorf("checkin_hours=%v want default [9] even when disabled", c.Schedule.CheckinHours)
 	}
 	if len(c.Schedule.KeepaliveHours) != 1 || c.Schedule.KeepaliveHours[0] != 22 {
 		t.Errorf("keepalive_hours=%v want default [22] even when disabled", c.Schedule.KeepaliveHours)
@@ -542,8 +574,8 @@ func TestScheduleEmptyHoursFallsBackToDefault(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(c.Schedule.CheckinHours) != 2 || c.Schedule.CheckinHours[0] != 9 || c.Schedule.CheckinHours[1] != 21 {
-				t.Errorf("checkin_hours=%v want default [9 21]", c.Schedule.CheckinHours)
+			if len(c.Schedule.CheckinHours) != 1 || c.Schedule.CheckinHours[0] != 9 {
+				t.Errorf("checkin_hours=%v want default [9]", c.Schedule.CheckinHours)
 			}
 			if len(c.Schedule.KeepaliveHours) != 1 || c.Schedule.KeepaliveHours[0] != 22 {
 				t.Errorf("keepalive_hours=%v want default [22]", c.Schedule.KeepaliveHours)

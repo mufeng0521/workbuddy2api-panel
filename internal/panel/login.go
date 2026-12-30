@@ -4,7 +4,8 @@
 //	  原方案在 Windows 上不可用），返回授权 URL；
 //	GET  /panel/api/login/poll   → 面板前端每 3s 轮询本接口；未完成返回 done=false，
 //	  完成后取 uid/nickname、凭证落盘 auths/workbuddy-<uid>.json、热加载进池
-//	  （pool.Add + Revive），并顺带签到 + 余额刷新 —— 免重启加载新账号。
+//	  （pool.Add + Revive）并立即返回 done=true（同 state 幂等），签到/激活/余额刷新
+//	  转后台异步执行 —— 免重启加载新账号。
 //
 // 无 PKCE（workbuddy 设备流由服务端签发 state），请求头与上游端点与 cmd/login 保持一致。
 package panel
@@ -155,19 +156,72 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 }
 
 // loginPoll 轮询登录态。未完成 → {done:false}；完成 → 建凭证、落盘、热加载、签到。
+//
+// 同一 state 的并发轮询走 per-state 单飞：仅一个请求实际执行上游/落盘/后台收尾，
+// 其余等待并复用缓存结果；首个请求失败释放单飞后，等待者最多接管重试 3 轮。
 func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("state")
 	if state == "" {
 		writeErr(w, http.StatusBadRequest, "missing state")
 		return
 	}
-	p.loginMu.Lock()
-	sess, known := p.logins[state]
-	p.loginMu.Unlock()
-	if !known {
-		writeErr(w, http.StatusNotFound, "unknown or expired state（请重新发起添加账号）")
+
+	var (
+		sess loginSession
+		call *loginInflightCall
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		p.loginMu.Lock()
+		cur, known := p.logins[state]
+		if !known {
+			p.loginMu.Unlock()
+			writeErr(w, http.StatusNotFound, "unknown or expired state（请重新发起添加账号）")
+			return
+		}
+		if cur.done {
+			// 锁内拷贝结果 map，避免并发读写同一 map。
+			cp := make(map[string]any, len(cur.result))
+			for k, v := range cur.result {
+				cp[k] = v
+			}
+			p.loginMu.Unlock()
+			writeJSON(w, http.StatusOK, cp)
+			return
+		}
+		if inflight, ok := p.loginInflight[state]; ok {
+			p.loginMu.Unlock()
+			select {
+			case <-inflight.doneCh:
+			case <-time.After(45 * time.Second):
+				// 上游慢（token 30s + account 30s）超过 45s 时返回 done=false 让前端继续轮询，
+				// 不要用 504 导致前端 stopPoll 误报失败；owner 完成后下轮直接命中 done 缓存。
+				writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "登录处理中，继续等待"})
+				return
+			case <-r.Context().Done():
+				writeErr(w, http.StatusRequestTimeout, "请求已取消")
+				return
+			}
+			continue
+		}
+		if p.loginInflight == nil {
+			p.loginInflight = make(map[string]*loginInflightCall)
+		}
+		call = &loginInflightCall{doneCh: make(chan struct{})}
+		p.loginInflight[state] = call
+		sess = cur
+		p.loginMu.Unlock()
+		break
+	}
+	if call == nil {
+		writeErr(w, http.StatusServiceUnavailable, "登录处理中，请稍后重试")
 		return
 	}
+	defer func() {
+		p.loginMu.Lock()
+		delete(p.loginInflight, state)
+		close(call.doneCh)
+		p.loginMu.Unlock()
+	}()
 	_, epToken, epAcct, origin := loginEndpoints(sess.realm)
 
 	// auth/token 是权威登录状态端点：pending 时业务 code 非 0（"login ing"）。
@@ -241,73 +295,40 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	p.cfg.Pool.Add(a)
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 
-	// 顺带签到 + 余额刷新（幂等；失败不影响登录结果，只体现在返回字段里）。
-	// realm 分支：CN 走 DailyCheckin；global 无 CN 签到体系，改为注册激活 + trial 领取
-	// （D4 门控同 scheduler：CN 任务端点对 global 不发起任何调用）。
-	checkinMsg := ""
-	remain := int64(-1)
-	total := int64(0)
-	if sess.realm == "global" {
-		// 注册激活（幂等）：region required 时自动补地区（白名单首个，HK）后重新激活。
-		// 失败不阻断登录结果（auth 已落盘），只在返回字段里体现。
-		if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
-			checkinMsg = "注册激活失败: " + err.Error()
-			log.Printf("panel: global 注册激活 uid=%s: %v", acct.UID, err)
-		} else if activated {
-			log.Printf("panel: global 注册激活 uid=%s 完成", acct.UID)
-		}
-		// trial 加油包（幂等 14051 = 已领过，非错误）。
-		if claimed, err := p.cfg.Upstream.ClaimTrial(a); err != nil {
-			checkinMsg = joinMsg(checkinMsg, "trial 领取失败: "+err.Error())
-			log.Printf("panel: global trial uid=%s: %v", acct.UID, err)
-		} else if claimed {
-			log.Printf("panel: global trial uid=%s 已领", acct.UID)
-		}
-	} else if !a.IsEnterprise() {
-		// 企业版跳过签到：上游 POST /v2/billing/meter/daily-checkin 对企业号
-		// 400 code 10001「企业账号不支持该操作」，发了只会把该错误写进登录返回。
-		// 下方 UserResource 余额查询照常（企业额度走 get-enterprise-user-usage 口径）。
-		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-			checkinMsg = err.Error()
-		}
-	}
-	if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
-		remain, total = rm, tt
-		p.cfg.Pool.ReenableIfCredits(acct.UID, rm, tt)
-	}
-
-	p.loginMu.Lock()
-	delete(p.logins, state)
-	p.loginMu.Unlock()
 	log.Printf("panel: 新账号已热加载 uid=%s nickname=%q realm=%s（免重启生效）", acct.UID, acct.Nickname, sess.realm)
 	// 严格企业切换会话门控开启时才提示切换会话将被跳过成长任务；默认放开不预警。
 	if p.strictEnterpriseSessionGate() && a.IsEnterpriseSession() && !a.IsEnterprise() {
 		log.Printf("panel: WARN uid=%s 的凭证为 enterprise_switch 会话，当前 strict_enterprise_session_gate=true，成长任务队列将跳过该账号", acct.UID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	checkinMsg := "后台签到与积分刷新中"
+	if a.IsEnterprise() {
+		checkinMsg = "企业账号已载入，后台刷新额度中"
+	}
+	result := map[string]any{
 		"done":            true,
 		"uid":             acct.UID,
 		"nickname":        acct.Nickname,
 		"realm":           sess.realm,
-		"credits":         remain,
-		"credits_total":   total,
+		"credits":         int64(-1),
+		"credits_total":   int64(0),
 		"checkin_message": checkinMsg,
-	})
-}
-
-// joinMsg 拼接 login 完成后的提示消息（多段用「；」连接，空段跳过）。
-func joinMsg(parts ...string) string {
-	out := ""
-	for _, s := range parts {
-		if s == "" {
-			continue
-		}
-		if out != "" {
-			out += "；"
-		}
-		out += s
 	}
-	return out
+
+	// 幂等完成缓存：保留 p.logins[state]（由 loginTTL 自然回收），标记 done 并缓存结果，
+	// 二次轮询直接返回缓存，不再打上游、不再重复触发后台收尾。
+	p.loginMu.Lock()
+	if cur, ok := p.logins[state]; ok {
+		cur.done = true
+		cur.result = result
+		p.logins[state] = cur
+	}
+	p.loginMu.Unlock()
+
+	writeJSON(w, http.StatusOK, result)
+
+	// 后台收尾（不依赖 HTTP request ctx）：global 激活+trial、个人号签到、余额刷新。
+	// realm 分支：CN/global 个人号统一由 triggerNewAccountCheckin 处理；企业号只刷余额。
+	go p.finishAddedAccount(acct.UID, sess.realm, "panel: global")
 }
 
 // loginRegions 返回 global 注册可选地区（panel 前端选地区弹窗用；CN 不调用）。

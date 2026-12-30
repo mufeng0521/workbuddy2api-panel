@@ -29,7 +29,8 @@
     "soft_rate_max": "2h"
   },
   "schedule": {
-    "checkin_hours": [9, 21],
+    "checkin_hours": [9],
+    "checkin_random_enabled": true,
     "growth_hours": [1],
     "travel_hours": [9, 21],
     "activity_hours": [10],

@@ -718,8 +718,11 @@ if ($('accRealmChips')) $('accRealmChips').addEventListener('click', ev => {
 $('accBody').addEventListener('click', ev => { if (ev.target.closest('[data-acc-reset]')) accFilterReset(); });
 
 $('btnCheckinAll').onclick = async () => {
-  try { await api('checkin_all', { method: 'POST' }); toast('全部签到已开始，结果见日志', 'ok'); }
-  catch (e) { toast(e.message, 'err'); }
+  try {
+    const r = await api('checkin_all', { method: 'POST' });
+    if (r && r.started === false) toast(r.message || '全量签到正在执行中', '');
+    else toast('全部签到已开始，结果见日志', 'ok');
+  } catch (e) { toast(e.message, 'err'); }
 };
 $('btnKeepaliveAll').onclick = async () => {
   try { await api('keepalive_all', { method: 'POST' }); toast('全部保活已开始，结果见日志', 'ok'); }
@@ -1278,7 +1281,8 @@ const CFG_MAP = {
   international_account_order: ['pool', 'account_order', 'international'],
   listen: ['listen'], api_key: ['api_key'],
   package_detail_limit: ['panel', 'package_detail_limit'],
-  checkin_hours: ['schedule', 'checkin_hours'], checkin_enabled: ['schedule', 'checkin_enabled'], growth_hours: ['schedule', 'growth_hours'], growth_enabled: ['schedule', 'growth_enabled'],
+  checkin_hours: ['schedule', 'checkin_hours'], checkin_enabled: ['schedule', 'checkin_enabled'], checkin_random_enabled: ['schedule', 'checkin_random_enabled'],
+  growth_hours: ['schedule', 'growth_hours'], growth_enabled: ['schedule', 'growth_enabled'],
   travel_hours: ['schedule', 'travel_hours'], travel_enabled: ['schedule', 'travel_enabled'],
   activity_hours: ['schedule', 'activity_hours'], activity_enabled: ['schedule', 'activity_enabled'],
   keepalive_hours: ['schedule', 'keepalive_hours'], keepalive_enabled: ['schedule', 'keepalive_enabled'],
@@ -1425,6 +1429,7 @@ $('cfgForm').onsubmit = async ev => {
 
 /* ── 添加账号 ─────────────────────────────────────────────────────── */
 function openAdd() {
+  loginState = null;
   $('addVeil').classList.add('on');
   // 重置到登录标签
   switchAddTab('login');
@@ -1432,6 +1437,7 @@ function openAdd() {
   $('addLoad').hidden = true; $('addReady').hidden = true;
   $('addDone').hidden = true; $('addErr').hidden = true;
   $('importDone').hidden = true; $('importErr').hidden = true;
+  $('addQr').innerHTML = ''; $('addQrBox').hidden = true;
   $('btnCopyUrl').hidden = true; $('btnOpenUrl').hidden = true;
   $('btnStartLogin').hidden = false; $('btnStartLogin').disabled = false;
   stopPoll();
@@ -1449,14 +1455,26 @@ function startAddLogin() {
   $('btnStartLogin').disabled = true;
   $('addLoad').hidden = false; $('addErr').hidden = true;
   api('login/start', { method: 'POST', body: JSON.stringify({ realm }) }).then(r => {
+    if (!$('addVeil').classList.contains('on')) return;
     loginState = r.state;
     $('addUrl').textContent = r.url;
+    $('addQrTip').textContent = r.realm === 'global'
+      ? '手机扫码或在手机浏览器打开链接登录（邮箱/验证码/SSO）'
+      : '微信 / 企业微信扫码授权，或打开下方链接';
+    try {
+      $('addQr').innerHTML = qrSVG(qrMatrix(r.url), 220);
+      $('addQrBox').hidden = false;
+    } catch (e) {
+      $('addQr').innerHTML = '';
+      $('addQrBox').hidden = true;
+    }
     $('addPick').hidden = true; // 选域锁定（会话已按该域发起）
     $('addLoad').hidden = true; $('addReady').hidden = false;
     $('btnStartLogin').hidden = true;
     $('btnCopyUrl').hidden = false; $('btnOpenUrl').hidden = false;
     loginTimer = setInterval(pollLogin, 3000);
   }).catch(e => {
+    if (!$('addVeil').classList.contains('on')) return;
     $('addLoad').hidden = true;
     $('btnStartLogin').disabled = false;
     $('addErr').hidden = false;
@@ -1465,24 +1483,27 @@ function startAddLogin() {
 }
 function stopPoll() { if (loginTimer) { clearInterval(loginTimer); loginTimer = null; } }
 async function pollLogin() {
-  if (!loginState) return;
+  const st = loginState;
+  if (!st) return;
   try {
-    const r = await api('login/poll?state=' + encodeURIComponent(loginState));
+    const r = await api('login/poll?state=' + encodeURIComponent(st));
+    if (st !== loginState || !$('addVeil').classList.contains('on')) return;
     if (r.done) {
       stopPoll();
       $('addReady').hidden = true;
       $('addDone').hidden = false;
-      $('addDone').textContent = '已添加 ' + (r.nickname || r.uid) + (r.realm === 'global' ? '（国际版）' : '') + (r.credits >= 0 ? ' · 积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '') + '，账号已载入池中';
-      setTimeout(() => { closeAdd(); loadOverview(true); }, 1600);
+      $('addDone').textContent = '已添加 ' + (r.nickname || r.uid) + (r.realm === 'global' ? '（国际版）' : '') + '，账号已载入池中' + (r.checkin_message ? '（' + r.checkin_message + '）' : '');
+      setTimeout(() => { closeAdd(); loadOverview(true); }, 1800);
     }
   } catch (e) {
+    if (st !== loginState || !$('addVeil').classList.contains('on')) return;
     stopPoll();
     $('addReady').hidden = true;
     $('addErr').hidden = false;
-    $('addErr').textContent = e.message + '（关闭后重新添加）';
+    $('addErr').textContent = e.message + '（会话已结束或过期；若刚扫码成功，请关闭窗口刷新列表确认）';
   }
 }
-function closeAdd() { stopPoll(); loginState = null; $('addVeil').classList.remove('on'); }
+function closeAdd() { stopPoll(); loginState = null; $('addQr').innerHTML = ''; $('addQrBox').hidden = true; $('addVeil').classList.remove('on'); }
 $('btnCloseAdd').onclick = closeAdd;
 $('btnStartLogin').onclick = startAddLogin;
 $('btnOpenUrl').onclick = () => open($('addUrl').textContent, '_blank');
@@ -1502,7 +1523,7 @@ $('importFile').onchange = async () => {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
     $('importDone').hidden = false;
-    $('importDone').textContent = '导入完成：成功 ' + d.imported + ' 个' + (d.skipped ? '，跳过 ' + d.skipped + ' 个' : '');
+    $('importDone').textContent = '导入完成：成功 ' + d.imported + ' 个' + (d.skipped ? '，跳过 ' + d.skipped + ' 个' : '') + '（签到与积分将在后台自动处理）';
     if (d.errors && d.errors.length) {
       console.warn('import errors:', d.errors);
     }

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -942,5 +945,1382 @@ func TestRunKeepaliveStopsOnContextCancel(t *testing.T) {
 	s.runKeepalive(ctx, false)
 	if calls.Load() != 1 {
 		t.Errorf("ctx 取消后应停止刷新剩余账号: calls=%d want 1", calls.Load())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 每日上午随机签到 + 新增个人账号立即尝试
+// ---------------------------------------------------------------------------
+
+// randomCheckinMock 模拟上游：记录 daily-checkin 调用次数与 X-User-Id；
+// 其余端点（余额/连登管家等）一律返回成功信封，避免后台 streak 产生噪音。
+type randomCheckinMock struct {
+	mu            sync.Mutex
+	checkinCalls  int
+	checkinUIDs   []string
+	resourceCalls int
+	streakCalls   int
+	handler       func(call int) (int, string)
+}
+
+func (m *randomCheckinMock) server() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+			m.mu.Lock()
+			m.checkinCalls++
+			call := m.checkinCalls
+			m.checkinUIDs = append(m.checkinUIDs, r.Header.Get("X-User-Id"))
+			h := m.handler
+			m.mu.Unlock()
+			if h != nil {
+				code, body := h(call)
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(body))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+			m.mu.Lock()
+			m.resourceCalls++
+			m.mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
+		case strings.HasSuffix(r.URL.Path, "/activity/growth/streak"):
+			m.mu.Lock()
+			m.streakCalls++
+			m.mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{"streak":{"days":1}}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
+		}
+	}))
+}
+
+func (m *randomCheckinMock) calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.checkinCalls
+}
+
+func (m *randomCheckinMock) resources() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resourceCalls
+}
+
+func (m *randomCheckinMock) streaks() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.streakCalls
+}
+
+func (m *randomCheckinMock) uids() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.checkinUIDs))
+	copy(out, m.checkinUIDs)
+	return out
+}
+
+func randomCheckinTestTime(h, m, s int) time.Time {
+	return time.Date(2026, 12, 30, h, m, s, 0, checkinCST)
+}
+
+func waitForScheduler(t *testing.T, timeout time.Duration, cond func() bool) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return cond()
+}
+
+func newRandomCheckinTestScheduler(t *testing.T, p *pool.Pool, up *upstream.Client, stateFile string, nowFn func() time.Time) *Scheduler {
+	t.Helper()
+	s := New(Config{
+		Pool:                 p,
+		Upstream:             up,
+		CheckinRandomEnabled: true,
+		CheckinStateFile:     stateFile,
+	})
+	s.randomCheckin.nowFn = nowFn
+	s.randomCheckin.tickEvery = 20 * time.Millisecond
+	s.randomCheckin.staggerStep = 0
+	s.randomCheckin.gapFn = func(min, max time.Duration) time.Duration { return 0 }
+	return s
+}
+
+func readCheckinStateFile(t *testing.T, path string) checkinStateFile {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read state file: %v", err)
+	}
+	var doc checkinStateFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse state file: %v", err)
+	}
+	return doc
+}
+
+func randomCheckinEntry(s *Scheduler, uid string) (checkinEntry, bool) {
+	s.randomCheckin.mu.Lock()
+	defer s.randomCheckin.mu.Unlock()
+	e, ok := s.randomCheckin.accounts[uid]
+	if !ok || e == nil {
+		return checkinEntry{}, false
+	}
+	return *e, true
+}
+
+func randomCheckinStreakDone(s *Scheduler) bool {
+	s.randomCheckin.mu.Lock()
+	defer s.randomCheckin.mu.Unlock()
+	return s.randomCheckin.streakDone
+}
+
+// TestCheckinRandomPlanWindowAndReloadStable 计划窗口 [08:00,09:30) / 补试窗口 [09:30,10:00)
+// 边界正确，且同日重载状态文件不重摇 PlanAt/RetryAt。
+func TestCheckinRandomPlanWindowAndReloadStable(t *testing.T) {
+	fixedNow := randomCheckinTestTime(7, 0, 0)
+	stateFile := filepath.Join(t.TempDir(), "checkin-random.json")
+	p := pool.New("")
+	for i := 0; i < 30; i++ {
+		p.Add(&auth.Auth{UID: fmt.Sprintf("u%02d", i), AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	}
+	mock := &randomCheckinMock{}
+	srv := mock.server()
+	defer srv.Close()
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := newRandomCheckinTestScheduler(t, p, up, stateFile, func() time.Time { return fixedNow })
+	s.randomCheckin.tick(context.Background(), s)
+
+	doc := readCheckinStateFile(t, stateFile)
+	if doc.Date != "2026-12-30" {
+		t.Fatalf("date=%q want 2026-12-30", doc.Date)
+	}
+	if len(doc.Accounts) != 30 {
+		t.Fatalf("accounts=%d want 30", len(doc.Accounts))
+	}
+	planStart, planEnd, retryStart, retryEnd := checkinDayWindow(fixedNow)
+	orig := make(map[string][2]int64, len(doc.Accounts))
+	for uid, e := range doc.Accounts {
+		if e.Status != checkinStatusPending || e.Attempts != 0 {
+			t.Errorf("%s status=%q attempts=%d want pending/0", uid, e.Status, e.Attempts)
+		}
+		if e.PlanAt < planStart.Unix() || e.PlanAt >= planEnd.Unix() {
+			t.Errorf("%s plan_at=%d want [%d,%d)", uid, e.PlanAt, planStart.Unix(), planEnd.Unix())
+		}
+		if e.RetryAt < retryStart.Unix() || e.RetryAt >= retryEnd.Unix() {
+			t.Errorf("%s retry_at=%d want [%d,%d)", uid, e.RetryAt, retryStart.Unix(), retryEnd.Unix())
+		}
+		orig[uid] = [2]int64{e.PlanAt, e.RetryAt}
+	}
+
+	// 随机源取上/下界：PlanAt 恰为 08:00:00 / 09:29:59，RetryAt 恰为 09:30:00 / 09:59:59。
+	edge := New(Config{CheckinRandomEnabled: true})
+	edge.randomCheckin.randInt64N = func(n int64) int64 { return 0 }
+	low := edge.randomCheckin.newEntryLocked(fixedNow)
+	if low.PlanAt != planStart.Unix() || low.RetryAt != retryStart.Unix() {
+		t.Errorf("lower bound plan=%d retry=%d want %d/%d", low.PlanAt, low.RetryAt, planStart.Unix(), retryStart.Unix())
+	}
+	edge.randomCheckin.randInt64N = func(n int64) int64 { return n - 1 }
+	high := edge.randomCheckin.newEntryLocked(fixedNow)
+	if high.PlanAt != planEnd.Unix()-1 || high.RetryAt != retryEnd.Unix()-1 {
+		t.Errorf("upper bound plan=%d retry=%d want %d/%d", high.PlanAt, high.RetryAt, planEnd.Unix()-1, retryEnd.Unix()-1)
+	}
+
+	// 同日重载状态文件：PlanAt/RetryAt 原样保留（重启不重摇）。
+	p2 := pool.New("")
+	for i := 0; i < 30; i++ {
+		p2.Add(&auth.Auth{UID: fmt.Sprintf("u%02d", i), AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	}
+	reloadNow := randomCheckinTestTime(7, 30, 0)
+	s2 := newRandomCheckinTestScheduler(t, p2, up, stateFile, func() time.Time { return reloadNow })
+	s2.randomCheckin.tick(context.Background(), s2)
+	doc2 := readCheckinStateFile(t, stateFile)
+	for uid, want := range orig {
+		e := doc2.Accounts[uid]
+		if e == nil {
+			t.Fatalf("%s missing after reload", uid)
+		}
+		if e.PlanAt != want[0] || e.RetryAt != want[1] {
+			t.Errorf("%s plan/retry changed after reload: got %d/%d want %d/%d", uid, e.PlanAt, e.RetryAt, want[0], want[1])
+		}
+	}
+}
+
+// TestNextWakeCheckinRandomEnabled 随机模式开启时整点 taskCheckin 不排程；关闭时恢复；
+// SetCheckinRandomEnabled 热切换立即反映到 nextWake。
+func TestNextWakeCheckinRandomEnabled(t *testing.T) {
+	s := New(Config{
+		CheckinHours:         []int{9},
+		KeepaliveHours:       []int{22},
+		TravelDisabled:       true,
+		ActivityDisabled:     true,
+		BlackcatDisabled:     true,
+		GrowthDisabled:       true,
+		CheckinRandomEnabled: true,
+	})
+	now := time.Date(2026, 12, 30, 8, 0, 0, 0, time.Local)
+	at, kinds := s.nextWake(now)
+	if hasKind(kinds, taskCheckin) {
+		t.Errorf("random enabled must not schedule taskCheckin: kinds=%v", kinds)
+	}
+	if want := time.Date(2026, 12, 30, 22, 0, 0, 0, time.Local); !at.Equal(want) || len(kinds) != 1 || kinds[0] != taskKeepalive {
+		t.Errorf("nextWake=%v kinds=%v want %v [keepalive]", at, kinds, want)
+	}
+	s.SetCheckinRandomEnabled(false)
+	at, kinds = s.nextWake(now)
+	if want := time.Date(2026, 12, 30, 9, 0, 0, 0, time.Local); !at.Equal(want) || !hasKind(kinds, taskCheckin) {
+		t.Errorf("random disabled: nextWake=%v kinds=%v want %v with taskCheckin", at, kinds, want)
+	}
+	s.SetCheckinRandomEnabled(true)
+	_, kinds = s.nextWake(now)
+	if hasKind(kinds, taskCheckin) {
+		t.Errorf("re-enabled random must remove taskCheckin again: kinds=%v", kinds)
+	}
+}
+
+// TestRandomCheckinTriggersAtPlanAndDedup 到点触发一次、池 CheckinDone 置位、
+// 后续 tick 不重复请求；上游「今天已签到」幂等拒绝同样算成功且不再重试。
+func TestRandomCheckinTriggersAtPlanAndDedup(t *testing.T) {
+	cases := []struct {
+		name            string
+		body            string
+		wantMsgContains string
+	}{
+		{"success", `{"code":0,"msg":"ok","data":{}}`, "签到成功"},
+		{"already", `{"code":10001,"msg":"今天已签到"}`, "已签到"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pool.New("")
+			p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+			mock := &randomCheckinMock{}
+			mock.handler = func(call int) (int, string) { return http.StatusOK, tc.body }
+			srv := mock.server()
+			defer srv.Close()
+			up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+			pre := randomCheckinTestTime(7, 0, 0)
+			now := randomCheckinTestTime(8, 15, 0)
+			s := newRandomCheckinTestScheduler(t, p, up, "", func() time.Time { return pre })
+			s.randomCheckin.tick(context.Background(), s)
+			s.randomCheckin.nowFn = func() time.Time { return now }
+			s.randomCheckin.mu.Lock()
+			s.randomCheckin.accounts["u1"].PlanAt = now.Unix() - 1
+			s.randomCheckin.mu.Unlock()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go s.StartRandomCheckin(ctx)
+			if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == 1 }) {
+				t.Fatalf("daily-checkin calls=%d want 1", mock.calls())
+			}
+			if !waitForScheduler(t, time.Second, func() bool {
+				st, _ := p.Status("u1")
+				return st.CheckinDone
+			}) {
+				t.Fatal("pool CheckinDone should be true")
+			}
+			if !waitForScheduler(t, time.Second, func() bool {
+				e, ok := randomCheckinEntry(s, "u1")
+				return ok && e.Status == checkinStatusSuccess && e.Attempts == 1
+			}) {
+				e, _ := randomCheckinEntry(s, "u1")
+				t.Fatalf("entry=%+v want success attempts=1", e)
+			}
+			time.Sleep(120 * time.Millisecond)
+			if got := mock.calls(); got != 1 {
+				t.Errorf("duplicate checkin requests: calls=%d want 1", got)
+			}
+			e, _ := randomCheckinEntry(s, "u1")
+			if !strings.Contains(e.Message, tc.wantMsgContains) {
+				t.Errorf("message=%q want contains %q", e.Message, tc.wantMsgContains)
+			}
+			if uids := mock.uids(); len(uids) != 1 || uids[0] != "u1" {
+				t.Errorf("called uids=%v want [u1]", uids)
+			}
+		})
+	}
+}
+
+// TestRandomCheckinSkipsEnterpriseAccounts 企业号不生成随机计划、不触发立即尝试，
+// 个人号对照正常触发。
+func TestRandomCheckinSkipsEnterpriseAccounts(t *testing.T) {
+	p := pool.New("")
+	aEnt := &auth.Auth{UID: "ent1", AccessToken: "at-ent", RefreshToken: "rt-ent", ExpiresAt: 9999999999, EnterpriseID: "ent-1"}
+	p.Add(aEnt)
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at-u1", RefreshToken: "rt-u1", ExpiresAt: 9999999999})
+	mock := &randomCheckinMock{}
+	srv := mock.server()
+	defer srv.Close()
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	now := randomCheckinTestTime(7, 0, 0)
+	s := newRandomCheckinTestScheduler(t, p, up, "", func() time.Time { return now })
+	s.randomCheckin.tick(context.Background(), s)
+	if _, ok := randomCheckinEntry(s, "ent1"); ok {
+		t.Error("enterprise account must not get random plan entry")
+	}
+	if _, ok := randomCheckinEntry(s, "u1"); !ok {
+		t.Fatal("personal account should get plan entry")
+	}
+	s.NoteAddedPersonalAccount("ent1", aEnt)
+	time.Sleep(80 * time.Millisecond)
+	if got := mock.calls(); got != 0 {
+		t.Errorf("enterprise immediate attempt must not call upstream: calls=%d", got)
+	}
+	if _, ok := randomCheckinEntry(s, "ent1"); ok {
+		t.Error("enterprise immediate attempt must not create entry")
+	}
+
+	// 个人号到期可正常触发，证明链路本身有效。
+	dueNow := randomCheckinTestTime(8, 15, 0)
+	s.randomCheckin.nowFn = func() time.Time { return dueNow }
+	s.randomCheckin.mu.Lock()
+	s.randomCheckin.accounts["u1"].PlanAt = dueNow.Unix() - 1
+	s.randomCheckin.mu.Unlock()
+	s.randomCheckin.tick(context.Background(), s)
+	if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == 1 }) {
+		t.Fatalf("personal account should trigger: calls=%d", mock.calls())
+	}
+	if !waitForScheduler(t, time.Second, func() bool {
+		e, ok := randomCheckinEntry(s, "u1")
+		return ok && e.Status == checkinStatusSuccess
+	}) {
+		t.Fatal("personal account checkin did not finish")
+	}
+	if uids := mock.uids(); len(uids) != 1 || uids[0] != "u1" {
+		t.Errorf("called uids=%v want [u1] (enterprise skipped)", uids)
+	}
+}
+
+// TestNoteAddedPersonalAccountImmediate 新增个人账号在非上午时段立即触发；重复调用、
+// 已签到、CheckinDisabled 均不重复发请求；立即尝试失败后同日再次登记不轰炸。
+func TestNoteAddedPersonalAccountImmediate(t *testing.T) {
+	t.Run("非上午时段立即触发且重复调用只打一次", func(t *testing.T) {
+		p := pool.New("")
+		a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+		p.Add(a)
+		mock := &randomCheckinMock{}
+		srv := mock.server()
+		defer srv.Close()
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(0, 10, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, filepath.Join(t.TempDir(), "checkin-random.json"), func() time.Time { return now })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go s.StartRandomCheckin(ctx)
+		s.NoteAddedPersonalAccount("u1", a)
+		if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == 1 }) {
+			t.Fatalf("immediate checkin calls=%d want 1", mock.calls())
+		}
+		if !waitForScheduler(t, time.Second, func() bool {
+			st, _ := p.Status("u1")
+			return st.CheckinDone
+		}) {
+			t.Fatal("CheckinDone should be true")
+		}
+		e, ok := randomCheckinEntry(s, "u1")
+		if !ok || e.Status != checkinStatusSuccess || !e.AddedTried || e.Attempts != 1 {
+			t.Fatalf("entry=%+v want success/added_tried/attempts=1", e)
+		}
+		s.NoteAddedPersonalAccount("u1", a)
+		time.Sleep(120 * time.Millisecond)
+		if got := mock.calls(); got != 1 {
+			t.Errorf("duplicate NoteAddedPersonalAccount triggered calls=%d want 1", got)
+		}
+	})
+
+	t.Run("未启动循环时兜底直接执行", func(t *testing.T) {
+		p := pool.New("")
+		a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+		p.Add(a)
+		mock := &randomCheckinMock{}
+		srv := mock.server()
+		defer srv.Close()
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(14, 0, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, "", func() time.Time { return now })
+		s.NoteAddedPersonalAccount("u1", a)
+		if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == 1 }) {
+			t.Fatalf("fallback immediate checkin calls=%d want 1", mock.calls())
+		}
+		if !waitForScheduler(t, time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, "u1")
+			return ok && e.Status == checkinStatusSuccess
+		}) {
+			e, _ := randomCheckinEntry(s, "u1")
+			t.Fatalf("entry=%+v want success", e)
+		}
+	})
+
+	t.Run("今日已签到不重复请求", func(t *testing.T) {
+		p := pool.New("")
+		a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+		p.Add(a)
+		p.NoteCheckinDone("u1")
+		mock := &randomCheckinMock{}
+		srv := mock.server()
+		defer srv.Close()
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(0, 10, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, "", func() time.Time { return now })
+		s.NoteAddedPersonalAccount("u1", a)
+		time.Sleep(100 * time.Millisecond)
+		if got := mock.calls(); got != 0 {
+			t.Errorf("already checked-in account must not call upstream: calls=%d", got)
+		}
+		e, ok := randomCheckinEntry(s, "u1")
+		if !ok || e.Status != checkinStatusSuccess {
+			t.Fatalf("entry=%+v want success", e)
+		}
+	})
+
+	t.Run("CheckinDisabled 跳过签到但仍刷余额", func(t *testing.T) {
+		p := pool.New("")
+		a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+		p.Add(a)
+		mock := &randomCheckinMock{}
+		srv := mock.server()
+		defer srv.Close()
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(0, 10, 0)
+		s := New(Config{
+			Pool:                 p,
+			Upstream:             up,
+			CheckinDisabled:      true,
+			CheckinRandomEnabled: true,
+		})
+		s.randomCheckin.nowFn = func() time.Time { return now }
+		s.NoteAddedPersonalAccount("u1", a)
+		if !waitForScheduler(t, 2*time.Second, func() bool { return mock.resources() == 1 }) {
+			t.Fatalf("CheckinDisabled should refresh balance once: resources=%d", mock.resources())
+		}
+		time.Sleep(80 * time.Millisecond)
+		if got := mock.calls(); got != 0 {
+			t.Errorf("CheckinDisabled must suppress DailyCheckin: calls=%d", got)
+		}
+		if got := mock.resources(); got != 1 {
+			t.Errorf("duplicate registration must not refresh twice: resources=%d want 1", got)
+		}
+		st, _ := p.Status("u1")
+		if st.CheckinDone {
+			t.Error("CheckinDisabled must not mark CheckinDone")
+		}
+		if st.Credits != 500 {
+			t.Errorf("balance refresh not applied: credits=%d want 500", st.Credits)
+		}
+		e, ok := randomCheckinEntry(s, "u1")
+		if !ok || e.Status != checkinStatusPending {
+			t.Fatalf("CheckinDisabled must not change entry checkin status: entry=%+v ok=%v", e, ok)
+		}
+		if e.AddedTried {
+			t.Fatalf("CheckinDisabled must not consume AddedTried: entry=%+v", e)
+		}
+		if !e.AddedBalanceOnly {
+			t.Fatalf("CheckinDisabled should set AddedBalanceOnly: entry=%+v", e)
+		}
+		// 禁用期间重复登记：AddedBalanceOnly 去重，不再刷余额。
+		s.NoteAddedPersonalAccount("u1", a)
+		time.Sleep(80 * time.Millisecond)
+		if got := mock.resources(); got != 1 {
+			t.Errorf("repeat NoteAddedPersonalAccount refreshed balance again: resources=%d want 1", got)
+		}
+		if got := mock.calls(); got != 0 {
+			t.Errorf("CheckinDisabled repeat must not call DailyCheckin: calls=%d", got)
+		}
+
+		// 热打开签到后再次添加该号：不得被禁用期的登记拦住，应触发新增立即签到。
+		s.Reconfigure(nil, nil, nil, nil, nil, nil, false, false, false, false, false, false)
+		s.NoteAddedPersonalAccount("u1", a)
+		if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == 1 }) {
+			t.Fatalf("re-enabled checkin should trigger immediate DailyCheckin: calls=%d want 1", mock.calls())
+		}
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			st, _ := p.Status("u1")
+			return st.CheckinDone
+		}) {
+			t.Fatal("re-enabled immediate checkin should mark CheckinDone")
+		}
+		if !waitForScheduler(t, time.Second, func() bool { return mock.resources() >= 2 }) {
+			t.Errorf("re-enabled immediate checkin should refresh balance too: resources=%d", mock.resources())
+		}
+		e, _ = randomCheckinEntry(s, "u1")
+		if !e.AddedTried || e.Status != checkinStatusSuccess || e.Attempts != 1 {
+			t.Fatalf("entry after re-enable=%+v want added_tried/success/attempts=1", e)
+		}
+	})
+
+	t.Run("立即尝试失败后重复登记不轰炸", func(t *testing.T) {
+		p := pool.New("")
+		a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+		p.Add(a)
+		mock := &randomCheckinMock{}
+		mock.handler = func(call int) (int, string) {
+			return http.StatusOK, `{"code":50001,"msg":"busy"}`
+		}
+		srv := mock.server()
+		defer srv.Close()
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(0, 10, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, filepath.Join(t.TempDir(), "checkin-random.json"), func() time.Time { return now })
+		s.NoteAddedPersonalAccount("u1", a)
+		s.NoteAddedPersonalAccount("u1", a)
+		if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == 1 }) {
+			t.Fatalf("immediate attempt calls=%d want 1", mock.calls())
+		}
+		if !waitForScheduler(t, time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, "u1")
+			return ok && e.Status == checkinStatusFailed && e.Attempts == 1
+		}) {
+			e, _ := randomCheckinEntry(s, "u1")
+			t.Fatalf("entry=%+v want failed/attempts=1", e)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if got := mock.calls(); got != 1 {
+			t.Errorf("duplicate registration caused extra calls=%d want 1", got)
+		}
+		e, _ := randomCheckinEntry(s, "u1")
+		if !e.AddedTried || e.RetryAt <= 0 {
+			t.Errorf("entry=%+v want added_tried=true and RetryAt preserved", e)
+		}
+		if !waitForScheduler(t, time.Second, func() bool { return mock.resources() >= 1 }) {
+			t.Errorf("failed immediate attempt should still refresh balance: resources=%d", mock.resources())
+		}
+	})
+}
+
+// TestRandomCheckinSkipsManuallyCheckedIn 用户已手动签到（Pool.CheckinDone=true）时
+// 随机计划不发起任何 DailyCheckin，entry 直接记 success。
+func TestRandomCheckinSkipsManuallyCheckedIn(t *testing.T) {
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.NoteCheckinDone("u1")
+	mock := &randomCheckinMock{}
+	srv := mock.server()
+	defer srv.Close()
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	now := randomCheckinTestTime(7, 0, 0)
+	s := newRandomCheckinTestScheduler(t, p, up, filepath.Join(t.TempDir(), "checkin-random.json"), func() time.Time { return now })
+	s.randomCheckin.tick(context.Background(), s)
+	if got := mock.calls(); got != 0 {
+		t.Errorf("manually checked-in account must not call upstream: calls=%d", got)
+	}
+	e, ok := randomCheckinEntry(s, "u1")
+	if !ok || e.Status != checkinStatusSuccess {
+		t.Fatalf("entry=%+v want success", e)
+	}
+	// 原计划窗口过后仍不发请求。
+	s.randomCheckin.nowFn = func() time.Time { return randomCheckinTestTime(9, 45, 0) }
+	s.randomCheckin.tick(context.Background(), s)
+	if got := mock.calls(); got != 0 {
+		t.Errorf("manually checked-in account must stay skipped: calls=%d", got)
+	}
+}
+
+// TestRandomCheckinFailureRetry 失败重试与 30 秒硬冷却：
+// - 09:45 首次失败后 RetryAt 重摇到 [09:45:30, 10:00)，1 秒后 tick 不补试；
+// - 到 RetryAt 触发第 2 次并成功；
+// - 09:59:40 失败窗口不足 30s → RetryAt=0 不再补试；
+// - 两次失败后不再补试；tick 触发还有 now-LastAt>=30 硬冷却。
+func TestRandomCheckinFailureRetry(t *testing.T) {
+	newCase := func(t *testing.T, handler func(call int) (int, string)) (*Scheduler, *pool.Pool, *randomCheckinMock, func(time.Time)) {
+		t.Helper()
+		var mu sync.Mutex
+		now := randomCheckinTestTime(7, 0, 0)
+		nowFn := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		setNow := func(tm time.Time) {
+			mu.Lock()
+			now = tm
+			mu.Unlock()
+		}
+		p := pool.New("")
+		p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		mock := &randomCheckinMock{handler: handler}
+		srv := mock.server()
+		t.Cleanup(srv.Close)
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		s := newRandomCheckinTestScheduler(t, p, up, filepath.Join(t.TempDir(), "checkin-random.json"), nowFn)
+		s.randomCheckin.tick(context.Background(), s) // 07:00 生成当日 entry
+		return s, p, mock, setNow
+	}
+	setEntryDue := func(s *Scheduler, planAt time.Time) {
+		s.randomCheckin.mu.Lock()
+		e := s.randomCheckin.accounts["u1"]
+		e.PlanAt = planAt.Unix()
+		e.RetryAt = 0
+		s.randomCheckin.mu.Unlock()
+	}
+
+	t.Run("09:45失败后补试冷却与成功补试", func(t *testing.T) {
+		s, p, mock, setNow := newCase(t, func(call int) (int, string) {
+			if call == 1 {
+				return http.StatusOK, `{"code":50001,"msg":"busy"}`
+			}
+			return http.StatusOK, `{"code":0,"msg":"ok","data":{}}`
+		})
+		s.randomCheckin.randInt64N = func(n int64) int64 { return 0 }
+		setEntryDue(s, randomCheckinTestTime(9, 44, 59))
+		setNow(randomCheckinTestTime(9, 45, 0))
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, "u1")
+			return ok && e.Status == checkinStatusFailed && e.Attempts == 1
+		}) {
+			e, _ := randomCheckinEntry(s, "u1")
+			t.Fatalf("entry after first attempt=%+v want failed/attempts=1", e)
+		}
+		if got := mock.calls(); got != 1 {
+			t.Fatalf("calls=%d want 1", got)
+		}
+		e, _ := randomCheckinEntry(s, "u1")
+		minRetry := randomCheckinTestTime(9, 45, 30).Unix()
+		maxRetry := randomCheckinTestTime(10, 0, 0).Unix()
+		if e.RetryAt < minRetry || e.RetryAt >= maxRetry {
+			t.Fatalf("retry_at=%d want [%d,%d)（失败后至少 30s 且落在补试窗口）", e.RetryAt, minRetry, maxRetry)
+		}
+		if !waitForScheduler(t, time.Second, func() bool { return mock.resources() >= 1 }) {
+			t.Errorf("failed attempt should still refresh balance: resources=%d", mock.resources())
+		}
+
+		// 失败 1 秒后 tick：不得触发第二次请求。
+		setNow(randomCheckinTestTime(9, 45, 1))
+		s.randomCheckin.tick(context.Background(), s)
+		time.Sleep(60 * time.Millisecond)
+		if got := mock.calls(); got != 1 {
+			t.Fatalf("retried 1s after failure: calls=%d want 1", got)
+		}
+
+		// 到 RetryAt 触发第 2 次并成功。
+		setNow(time.Unix(e.RetryAt, 0))
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			e2, ok := randomCheckinEntry(s, "u1")
+			return ok && e2.Status == checkinStatusSuccess && e2.Attempts == 2
+		}) {
+			e2, _ := randomCheckinEntry(s, "u1")
+			t.Fatalf("entry after retry=%+v want success/attempts=2", e2)
+		}
+		if got := mock.calls(); got != 2 {
+			t.Fatalf("calls=%d want 2", got)
+		}
+		if st, _ := p.Status("u1"); !st.CheckinDone {
+			t.Error("CheckinDone should be true after retry success")
+		}
+		if !waitForScheduler(t, time.Second, func() bool { return mock.resources() >= 2 }) {
+			t.Errorf("both attempts should refresh balance: resources=%d", mock.resources())
+		}
+		// 成功后再 tick 不再请求。
+		setNow(randomCheckinTestTime(9, 55, 0))
+		s.randomCheckin.tick(context.Background(), s)
+		time.Sleep(60 * time.Millisecond)
+		if got := mock.calls(); got != 2 {
+			t.Errorf("extra request after success: calls=%d want 2", got)
+		}
+	})
+
+	t.Run("09:59:40失败窗口不足30秒不再补试", func(t *testing.T) {
+		s, _, mock, setNow := newCase(t, func(call int) (int, string) {
+			return http.StatusOK, `{"code":50001,"msg":"busy"}`
+		})
+		setEntryDue(s, randomCheckinTestTime(9, 59, 39))
+		setNow(randomCheckinTestTime(9, 59, 40))
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, "u1")
+			return ok && e.Status == checkinStatusFailed && e.Attempts == 1
+		}) {
+			t.Fatal("first attempt did not fail")
+		}
+		e, _ := randomCheckinEntry(s, "u1")
+		if e.RetryAt != 0 {
+			t.Fatalf("retry_at=%d want 0 (窗口不足 30s)", e.RetryAt)
+		}
+		if !waitForScheduler(t, time.Second, func() bool { return mock.resources() >= 1 }) {
+			t.Errorf("failed attempt should still refresh balance: resources=%d", mock.resources())
+		}
+		setNow(randomCheckinTestTime(10, 1, 0))
+		s.randomCheckin.tick(context.Background(), s)
+		time.Sleep(80 * time.Millisecond)
+		if got := mock.calls(); got != 1 {
+			t.Errorf("retried after retry window: calls=%d want 1", got)
+		}
+	})
+
+	t.Run("两次失败后不再补试", func(t *testing.T) {
+		s, _, mock, setNow := newCase(t, func(call int) (int, string) {
+			return http.StatusOK, `{"code":50001,"msg":"busy"}`
+		})
+		s.randomCheckin.randInt64N = func(n int64) int64 { return 0 }
+		setEntryDue(s, randomCheckinTestTime(9, 44, 59))
+		setNow(randomCheckinTestTime(9, 45, 0))
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, "u1")
+			return ok && e.Status == checkinStatusFailed && e.Attempts == 1
+		}) {
+			t.Fatal("first attempt did not fail")
+		}
+		e, _ := randomCheckinEntry(s, "u1")
+		if e.RetryAt != randomCheckinTestTime(9, 45, 30).Unix() {
+			t.Fatalf("retry_at=%d want 09:45:30", e.RetryAt)
+		}
+		setNow(time.Unix(e.RetryAt, 0))
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			e2, ok := randomCheckinEntry(s, "u1")
+			return ok && e2.Status == checkinStatusFailed && e2.Attempts == 2
+		}) {
+			e2, _ := randomCheckinEntry(s, "u1")
+			t.Fatalf("entry after retry=%+v want failed/attempts=2", e2)
+		}
+		e, _ = randomCheckinEntry(s, "u1")
+		if e.RetryAt != 0 {
+			t.Errorf("retry_at=%d want 0 after attempts=2", e.RetryAt)
+		}
+		if got := mock.calls(); got != 2 {
+			t.Fatalf("calls=%d want 2", got)
+		}
+		setNow(randomCheckinTestTime(9, 59, 59))
+		s.randomCheckin.tick(context.Background(), s)
+		time.Sleep(80 * time.Millisecond)
+		if got := mock.calls(); got != 2 {
+			t.Errorf("retried after attempts=2: calls=%d want 2", got)
+		}
+	})
+
+	t.Run("补试触发有30秒硬冷却", func(t *testing.T) {
+		s, _, mock, setNow := newCase(t, func(call int) (int, string) {
+			return http.StatusOK, `{"code":0,"msg":"ok","data":{}}`
+		})
+		// 手工构造 failed(Attempts=1) 且 RetryAt 早于冷却：tick 不得触发。
+		s.randomCheckin.mu.Lock()
+		e := s.randomCheckin.accounts["u1"]
+		e.Status = checkinStatusFailed
+		e.Attempts = 1
+		e.LastAt = randomCheckinTestTime(9, 45, 0).Unix()
+		e.RetryAt = randomCheckinTestTime(9, 45, 1).Unix()
+		s.randomCheckin.mu.Unlock()
+		setNow(randomCheckinTestTime(9, 45, 1))
+		s.randomCheckin.tick(context.Background(), s)
+		time.Sleep(60 * time.Millisecond)
+		if got := mock.calls(); got != 0 {
+			t.Fatalf("retry fired inside 30s cooldown: calls=%d want 0", got)
+		}
+		setNow(randomCheckinTestTime(9, 45, 30))
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == 1 }) {
+			t.Fatalf("retry should fire after 30s cooldown: calls=%d want 1", mock.calls())
+		}
+	})
+}
+
+// TestRandomCheckinLateStartStaggersCatchup 迟到/窗口后启动不立即全池齐射：
+// 每个过期号分到 now+5s、+35s、+65s 错峰时点，RetryAt 置 0；逐时点各触发一次。
+func TestRandomCheckinLateStartStaggersCatchup(t *testing.T) {
+	var mu sync.Mutex
+	now := randomCheckinTestTime(10, 30, 0)
+	setNow := func(tm time.Time) {
+		mu.Lock()
+		now = tm
+		mu.Unlock()
+	}
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	p := pool.New("")
+	for _, uid := range []string{"u1", "u2", "u3"} {
+		p.Add(&auth.Auth{UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	}
+	mock := &randomCheckinMock{}
+	srv := mock.server()
+	defer srv.Close()
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := newRandomCheckinTestScheduler(t, p, up, filepath.Join(t.TempDir(), "checkin-random.json"), nowFn)
+	s.randomCheckin.tick(context.Background(), s)
+	if got := mock.calls(); got != 0 {
+		t.Fatalf("late-start tick must not fire immediately: calls=%d", got)
+	}
+	base := randomCheckinTestTime(10, 30, 0)
+	slots := []time.Time{
+		base.Add(checkinCatchupFirstDelay),
+		base.Add(checkinCatchupFirstDelay + checkinCatchupSpacing),
+		base.Add(checkinCatchupFirstDelay + 2*checkinCatchupSpacing),
+	}
+	uids := []string{"u1", "u2", "u3"}
+	for i, uid := range uids {
+		e, ok := randomCheckinEntry(s, uid)
+		if !ok {
+			t.Fatalf("%s entry missing", uid)
+		}
+		if e.PlanAt != slots[i].Unix() {
+			t.Errorf("%s plan_at=%d want %d", uid, e.PlanAt, slots[i].Unix())
+		}
+		if e.RetryAt != 0 {
+			t.Errorf("%s retry_at=%d want 0 (catch-up slot after 09:30)", uid, e.RetryAt)
+		}
+	}
+	for i, slot := range slots {
+		setNow(slot)
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == i+1 }) {
+			t.Fatalf("slot %d: calls=%d want %d", i+1, mock.calls(), i+1)
+		}
+		if !waitForScheduler(t, time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, uids[i])
+			return ok && e.Status == checkinStatusSuccess
+		}) {
+			t.Fatalf("slot %d account %s did not finish", i+1, uids[i])
+		}
+	}
+}
+
+// TestCheckinRandomStateCorruptionAndRecovery 状态文件损坏隔离、running 中断恢复、
+// 跨日旧计划丢弃重建。
+func TestCheckinRandomStateCorruptionAndRecovery(t *testing.T) {
+	now := randomCheckinTestTime(7, 0, 0)
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	mock := &randomCheckinMock{}
+	srv := mock.server()
+	defer srv.Close()
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+
+	t.Run("损坏文件隔离并重建", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "checkin-random.json")
+		if err := os.WriteFile(stateFile, []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := newRandomCheckinTestScheduler(t, p, up, stateFile, func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s)
+		if _, err := os.Stat(stateFile + ".corrupt"); err != nil {
+			t.Fatalf("corrupt file should be quarantined: %v", err)
+		}
+		doc := readCheckinStateFile(t, stateFile)
+		if doc.Date != "2026-12-30" || doc.Accounts["u1"] == nil {
+			t.Fatalf("state should be rebuilt: %+v", doc)
+		}
+	})
+
+	t.Run("running 恢复为 failed 且保留 attempts", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "checkin-random.json")
+		raw, _ := json.Marshal(checkinStateFile{
+			Date: "2026-12-30",
+			Accounts: map[string]*checkinEntry{
+				"u1": {
+					PlanAt:   randomCheckinTestTime(8, 30, 0).Unix(),
+					RetryAt:  randomCheckinTestTime(9, 45, 0).Unix(),
+					Attempts: 1,
+					Status:   checkinStatusRunning,
+					LastAt:   now.Unix(),
+				},
+			},
+		})
+		if err := os.WriteFile(stateFile, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := newRandomCheckinTestScheduler(t, p, up, stateFile, func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s)
+		e, ok := randomCheckinEntry(s, "u1")
+		if !ok || e.Status != checkinStatusFailed || e.Attempts != 1 || e.Message != checkinInterruptedMsg {
+			t.Fatalf("entry=%+v want failed attempts=1 message=%q", e, checkinInterruptedMsg)
+		}
+		doc := readCheckinStateFile(t, stateFile)
+		if doc.Accounts["u1"].Status != checkinStatusFailed {
+			t.Errorf("persisted status=%q want failed", doc.Accounts["u1"].Status)
+		}
+	})
+
+	t.Run("跨日旧计划丢弃重建", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "checkin-random.json")
+		raw, _ := json.Marshal(checkinStateFile{
+			Date:       "2026-12-29",
+			StreakDone: true,
+			Accounts: map[string]*checkinEntry{
+				"u1": {PlanAt: randomCheckinTestTime(8, 30, 0).Unix(), Status: checkinStatusSuccess, Attempts: 1},
+			},
+		})
+		if err := os.WriteFile(stateFile, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s := newRandomCheckinTestScheduler(t, p, up, stateFile, func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s)
+		doc := readCheckinStateFile(t, stateFile)
+		if doc.Date != "2026-12-30" || doc.StreakDone {
+			t.Fatalf("date=%q streak_done=%v want today/false", doc.Date, doc.StreakDone)
+		}
+		e := doc.Accounts["u1"]
+		if e == nil || e.Status != checkinStatusPending || e.Attempts != 0 {
+			t.Fatalf("old day entry should be rebuilt: %+v", e)
+		}
+	})
+}
+
+// TestRandomCheckinCrossMidnightResponseDoesNotPolluteNewDay 23:59:59 发出、00:00:05
+// 返回成功的请求不得把新一天 entry 标 success，也不得把 Pool.CheckinDone 误标今天；
+// 新一天 entry 下一轮仍正常触发签到。
+func TestRandomCheckinCrossMidnightResponseDoesNotPolluteNewDay(t *testing.T) {
+	realToday := checkinDate(time.Now())
+	dayT, err := time.ParseInLocation("2006-01-02", realToday, checkinCST)
+	if err != nil {
+		t.Fatal(err)
+	}
+	simToday := dayT
+	simYesterday := dayT.AddDate(0, 0, -1)
+
+	var mu sync.Mutex
+	now := time.Date(simYesterday.Year(), simYesterday.Month(), simYesterday.Day(), 7, 0, 0, 0, checkinCST)
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	setNow := func(tm time.Time) {
+		mu.Lock()
+		now = tm
+		mu.Unlock()
+	}
+
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	reqStarted := make(chan struct{})
+	release := make(chan struct{})
+	mock := &randomCheckinMock{}
+	mock.handler = func(call int) (int, string) {
+		if call == 1 {
+			setNow(time.Date(simToday.Year(), simToday.Month(), simToday.Day(), 0, 0, 5, 0, checkinCST))
+			close(reqStarted)
+			<-release
+		}
+		return http.StatusOK, `{"code":0,"msg":"ok","data":{}}`
+	}
+	srv := mock.server()
+	defer srv.Close()
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := newRandomCheckinTestScheduler(t, p, up, filepath.Join(t.TempDir(), "checkin-random.json"), getNow)
+	s.randomCheckin.tick(context.Background(), s) // 模拟昨天 07:00 生成计划
+	s.randomCheckin.mu.Lock()
+	e := s.randomCheckin.accounts["u1"]
+	e.PlanAt = time.Date(simYesterday.Year(), simYesterday.Month(), simYesterday.Day(), 23, 59, 58, 0, checkinCST).Unix()
+	s.randomCheckin.mu.Unlock()
+	setNow(time.Date(simYesterday.Year(), simYesterday.Month(), simYesterday.Day(), 23, 59, 59, 0, checkinCST))
+	s.randomCheckin.tick(context.Background(), s) // 发起请求（reqDay=昨天）
+	select {
+	case <-reqStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("checkin request did not start")
+	}
+
+	// 请求进行中跨过零点：tick 重置到新一天并生成今日 pending entry。
+	s.randomCheckin.tick(context.Background(), s)
+	newEntry, ok := randomCheckinEntry(s, "u1")
+	if !ok || newEntry.Status == checkinStatusSuccess {
+		t.Fatalf("new day entry=%+v want pending (not success)", newEntry)
+	}
+
+	close(release)
+	if !waitForScheduler(t, 2*time.Second, func() bool { return mock.resources() >= 1 }) {
+		t.Fatalf("post-attempt balance refresh did not run: resources=%d", mock.resources())
+	}
+	// 新一天 entry 不得被昨天请求标 success；pool 不得误标今天已签。
+	if got, ok := randomCheckinEntry(s, "u1"); !ok || got.Status == checkinStatusSuccess {
+		t.Fatalf("new day entry polluted by yesterday response: %+v", got)
+	}
+	if st, _ := p.Status("u1"); st.CheckinDone {
+		t.Fatal("pool CheckinDone must not mark today for yesterday request")
+	}
+
+	// 推进到今天新 entry 的 PlanAt，下一轮应正常触发今天的签到。
+	todayEntry, _ := randomCheckinEntry(s, "u1")
+	setNow(time.Unix(todayEntry.PlanAt, 0))
+	s.randomCheckin.tick(context.Background(), s)
+	if !waitForScheduler(t, 2*time.Second, func() bool { return mock.calls() == 2 }) {
+		t.Fatalf("today checkin not triggered: calls=%d want 2", mock.calls())
+	}
+	if !waitForScheduler(t, 2*time.Second, func() bool {
+		st, _ := p.Status("u1")
+		return st.CheckinDone
+	}) {
+		t.Fatal("today checkin success should mark CheckinDone")
+	}
+}
+
+// TestRandomCheckinFailureStillRefreshesBalance 签到失败仍执行一次余额刷新并更新池余额。
+func TestRandomCheckinFailureStillRefreshesBalance(t *testing.T) {
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	mock := &randomCheckinMock{}
+	mock.handler = func(call int) (int, string) {
+		return http.StatusOK, `{"code":50001,"msg":"busy"}`
+	}
+	srv := mock.server()
+	defer srv.Close()
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	now := randomCheckinTestTime(9, 45, 0)
+	s := newRandomCheckinTestScheduler(t, p, up, "", func() time.Time { return now })
+	s.randomCheckin.tick(context.Background(), s) // 09:45 首次 tick 生成 catchup 计划
+	s.randomCheckin.mu.Lock()
+	s.randomCheckin.accounts["u1"].PlanAt = now.Unix() - 1
+	s.randomCheckin.mu.Unlock()
+	s.randomCheckin.tick(context.Background(), s)
+	if !waitForScheduler(t, 2*time.Second, func() bool {
+		e, ok := randomCheckinEntry(s, "u1")
+		return ok && e.Status == checkinStatusFailed && e.Attempts == 1
+	}) {
+		e, _ := randomCheckinEntry(s, "u1")
+		t.Fatalf("entry=%+v want failed/attempts=1", e)
+	}
+	if !waitForScheduler(t, time.Second, func() bool { return mock.resources() >= 1 }) {
+		t.Fatalf("failed attempt should refresh balance: resources=%d", mock.resources())
+	}
+	st, _ := p.Status("u1")
+	if st.Credits != 500 {
+		t.Errorf("pool credits=%d want 500 (balance refresh applied on failure)", st.Credits)
+	}
+	if st.CheckinDone {
+		t.Error("failed attempt must not mark CheckinDone")
+	}
+}
+
+// TestRandomCheckinStreakTiming 连登管家时机：
+// 10:06 仍有未来 pending / 未补试 failed（在途）时不触发；全部落定且有号已签后
+// 触发一次并置 streak_done=true，后续 tick 不再触发；手动 RunCheckinNow 也置 true。
+func TestRandomCheckinStreakTiming(t *testing.T) {
+	t.Run("10:06 pending 未落定不触发，落定后触发一次", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "checkin-random.json")
+		raw, _ := json.Marshal(checkinStateFile{
+			Date: "2026-12-30",
+			Accounts: map[string]*checkinEntry{
+				"u1": {PlanAt: randomCheckinTestTime(8, 0, 0).Unix(), RetryAt: randomCheckinTestTime(9, 30, 0).Unix(), Attempts: 1, Status: checkinStatusSuccess, LastAt: randomCheckinTestTime(8, 0, 0).Unix()},
+				"u2": {PlanAt: randomCheckinTestTime(10, 10, 0).Unix(), RetryAt: 0, Attempts: 0, Status: checkinStatusPending},
+			},
+		})
+		if err := os.WriteFile(stateFile, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := pool.New("")
+		p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		mock := &randomCheckinMock{}
+		srv := mock.server()
+		defer srv.Close()
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(10, 6, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, stateFile, func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s)
+		if randomCheckinStreakDone(s) {
+			t.Fatal("10:06 仍有 pending(PlanAt=10:10) 时不得触发连登管家")
+		}
+		if got := mock.streaks(); got != 0 {
+			t.Fatalf("streak calls=%d want 0", got)
+		}
+		if got := mock.calls(); got != 0 {
+			t.Fatalf("daily-checkin calls=%d want 0 (u1 success, u2 future)", got)
+		}
+
+		// 推到 10:10 触发 u2；落定后下一轮触发连登管家一次。
+		now = randomCheckinTestTime(10, 10, 0)
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, "u2")
+			return ok && e.Status == checkinStatusSuccess
+		}) {
+			t.Fatal("u2 checkin did not finish")
+		}
+		now = randomCheckinTestTime(10, 10, 1)
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			return randomCheckinStreakDone(s) && mock.streaks() >= 1
+		}) {
+			t.Fatalf("streak should trigger after all settled: streakDone=%v streaks=%d", randomCheckinStreakDone(s), mock.streaks())
+		}
+		streakCount := mock.streaks()
+		now = randomCheckinTestTime(10, 10, 2)
+		s.randomCheckin.tick(context.Background(), s)
+		time.Sleep(80 * time.Millisecond)
+		if got := mock.streaks(); got != streakCount {
+			t.Errorf("streak ran again after streak_done: calls=%d want %d", got, streakCount)
+		}
+		if doc := readCheckinStateFile(t, stateFile); !doc.StreakDone {
+			t.Error("state file streak_done should be true")
+		}
+	})
+
+	t.Run("10:06 failed 补试在途不触发，落定后触发一次", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "checkin-random.json")
+		raw, _ := json.Marshal(checkinStateFile{
+			Date: "2026-12-30",
+			Accounts: map[string]*checkinEntry{
+				"u1": {PlanAt: randomCheckinTestTime(8, 0, 0).Unix(), RetryAt: randomCheckinTestTime(9, 30, 0).Unix(), Attempts: 1, Status: checkinStatusSuccess, LastAt: randomCheckinTestTime(8, 0, 0).Unix()},
+				"u2": {PlanAt: randomCheckinTestTime(8, 0, 0).Unix(), RetryAt: randomCheckinTestTime(9, 58, 0).Unix(), Attempts: 1, Status: checkinStatusFailed, LastAt: randomCheckinTestTime(9, 57, 0).Unix()},
+			},
+		})
+		if err := os.WriteFile(stateFile, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := pool.New("")
+		p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		p.Add(&auth.Auth{UID: "u2", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		started := make(chan struct{})
+		release := make(chan struct{})
+		mock := &randomCheckinMock{}
+		mock.handler = func(call int) (int, string) {
+			if call == 1 {
+				close(started)
+				<-release
+			}
+			return http.StatusOK, `{"code":0,"msg":"ok","data":{}}`
+		}
+		srv := mock.server()
+		defer srv.Close()
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(10, 6, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, stateFile, func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s) // 触发 u2 补试（请求阻塞在 mock）
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("u2 retry request did not start")
+		}
+		if randomCheckinStreakDone(s) {
+			t.Fatal("补试在途时不得触发连登管家")
+		}
+		if got := mock.streaks(); got != 0 {
+			t.Fatalf("streak calls=%d want 0 while retry in flight", got)
+		}
+		close(release)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, "u2")
+			return ok && e.Status == checkinStatusSuccess
+		}) {
+			t.Fatal("u2 retry did not finish")
+		}
+		now = randomCheckinTestTime(10, 6, 1)
+		s.randomCheckin.tick(context.Background(), s)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			return randomCheckinStreakDone(s) && mock.streaks() >= 1
+		}) {
+			t.Fatalf("streak should trigger after retry settled: streakDone=%v streaks=%d", randomCheckinStreakDone(s), mock.streaks())
+		}
+		streakCount := mock.streaks()
+		now = randomCheckinTestTime(10, 6, 2)
+		s.randomCheckin.tick(context.Background(), s)
+		time.Sleep(80 * time.Millisecond)
+		if got := mock.streaks(); got != streakCount {
+			t.Errorf("streak ran again: calls=%d want %d", got, streakCount)
+		}
+	})
+
+	t.Run("手动 RunCheckinNow 后 streak_done 置 true", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "checkin-random.json")
+		p := pool.New("")
+		p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		mock := &randomCheckinMock{}
+		srv := mock.server()
+		defer srv.Close()
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(7, 0, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, stateFile, func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s)
+		if randomCheckinStreakDone(s) {
+			t.Fatal("07:00 尚未签到不应触发 streak")
+		}
+		s.RunCheckinNow()
+		if !randomCheckinStreakDone(s) {
+			t.Fatal("手动 RunCheckinNow 后 streak_done 应置 true")
+		}
+		doc := readCheckinStateFile(t, stateFile)
+		if !doc.StreakDone {
+			t.Error("state file streak_done should be true after RunCheckinNow")
+		}
+		e, _ := randomCheckinEntry(s, "u1")
+		if e.Status != checkinStatusSuccess {
+			t.Errorf("markCheckinSuccess did not update entry: %+v", e)
+		}
+	})
+}
+
+// TestRunCheckinNowRandomInflightMutualExclusion 手动 RunCheckinNow 与随机调度共享
+// 按 uid 的 inflight：同 uid 不会并发发两个 daily-checkin（并发峰值恒为 1）。
+func TestRunCheckinNowRandomInflightMutualExclusion(t *testing.T) {
+	newConcurrencyMock := func(t *testing.T) (*httptest.Server, *atomic.Int32, *atomic.Int32, *atomic.Int32, chan struct{}, chan struct{}) {
+		t.Helper()
+		var calls, active, maxActive, resourceCalls atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+				c := calls.Add(1)
+				a := active.Add(1)
+				for {
+					m := maxActive.Load()
+					if a <= m || maxActive.CompareAndSwap(m, a) {
+						break
+					}
+				}
+				if c == 1 {
+					once.Do(func() { close(started) })
+					<-release
+				}
+				active.Add(-1)
+				_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
+			case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+				resourceCalls.Add(1)
+				_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
+			default:
+				_, _ = w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &calls, &active, &maxActive, started, release
+	}
+
+	t.Run("手动在途时随机到点跳过", func(t *testing.T) {
+		srv, calls, _, maxActive, started, release := newConcurrencyMock(t)
+		p := pool.New("")
+		p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(8, 15, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, "", func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s)
+		s.randomCheckin.mu.Lock()
+		s.randomCheckin.accounts["u1"].PlanAt = now.Unix() - 1
+		s.randomCheckin.mu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			s.RunCheckinNow()
+			close(done)
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("manual checkin did not start")
+		}
+		// 手动占用 inflight 期间，随机到点 tick 不应再发请求。
+		s.randomCheckin.tick(context.Background(), s)
+		time.Sleep(80 * time.Millisecond)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("concurrent daily-checkin calls=%d want 1", got)
+		}
+		close(release)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("RunCheckinNow did not finish")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("daily-checkin calls=%d want 1", got)
+		}
+		if got := maxActive.Load(); got != 1 {
+			t.Errorf("max concurrent daily-checkin=%d want 1", got)
+		}
+	})
+
+	t.Run("随机在途时手动签到跳过但照常刷余额", func(t *testing.T) {
+		srv, calls, _, maxActive, started, release := newConcurrencyMock(t)
+		p := pool.New("")
+		p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+		up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+		now := randomCheckinTestTime(8, 15, 0)
+		s := newRandomCheckinTestScheduler(t, p, up, "", func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s)
+		s.randomCheckin.mu.Lock()
+		s.randomCheckin.accounts["u1"].PlanAt = now.Unix() - 1
+		s.randomCheckin.mu.Unlock()
+		s.randomCheckin.tick(context.Background(), s) // 触发随机请求（mock 阻塞）
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("random checkin did not start")
+		}
+		s.RunCheckinNow() // 同 uid inflight 被占：跳过 DailyCheckin，仍刷余额
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("daily-checkin calls=%d want 1 (manual must skip)", got)
+		}
+		if got := maxActive.Load(); got != 1 {
+			t.Fatalf("max concurrent daily-checkin=%d want 1", got)
+		}
+		close(release)
+		if !waitForScheduler(t, 2*time.Second, func() bool {
+			e, ok := randomCheckinEntry(s, "u1")
+			return ok && e.Status == checkinStatusSuccess
+		}) {
+			t.Fatal("random checkin did not finish")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("daily-checkin calls=%d want 1", got)
+		}
+		if got := maxActive.Load(); got != 1 {
+			t.Errorf("max concurrent daily-checkin=%d want 1", got)
+		}
+	})
+}
+
+// TestCheckinRandomReloadRescheduleDeterministic 重启重排按 (PlanAt, uid) 排序：
+// 同一状态文件多次加载分配顺序一致；重排后 RetryAt<=PlanAt 的置 0。
+func TestCheckinRandomReloadRescheduleDeterministic(t *testing.T) {
+	now := randomCheckinTestTime(11, 0, 0)
+	p := pool.New("")
+	for _, uid := range []string{"u1", "u2", "u3"} {
+		p.Add(&auth.Auth{UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	}
+	mock := &randomCheckinMock{}
+	srv := mock.server()
+	defer srv.Close()
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+
+	writeState := func() string {
+		path := filepath.Join(t.TempDir(), "checkin-random.json")
+		raw, _ := json.Marshal(checkinStateFile{
+			Date: "2026-12-30",
+			Accounts: map[string]*checkinEntry{
+				"u1": {PlanAt: randomCheckinTestTime(8, 0, 0).Unix(), RetryAt: randomCheckinTestTime(8, 30, 0).Unix(), Status: checkinStatusPending},
+				"u2": {PlanAt: randomCheckinTestTime(8, 0, 0).Unix(), RetryAt: randomCheckinTestTime(9, 0, 0).Unix(), Status: checkinStatusPending},
+				"u3": {PlanAt: randomCheckinTestTime(8, 0, 0).Unix(), RetryAt: randomCheckinTestTime(9, 30, 0).Unix(), Status: checkinStatusPending},
+			},
+		})
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	load := func(path string) checkinStateFile {
+		s := newRandomCheckinTestScheduler(t, p, up, path, func() time.Time { return now })
+		s.randomCheckin.tick(context.Background(), s)
+		return readCheckinStateFile(t, path)
+	}
+	doc1 := load(writeState())
+	doc2 := load(writeState())
+	wantPlan := map[string]int64{
+		"u1": now.Add(checkinCatchupFirstDelay).Unix(),
+		"u2": now.Add(checkinCatchupFirstDelay + checkinCatchupSpacing).Unix(),
+		"u3": now.Add(checkinCatchupFirstDelay + 2*checkinCatchupSpacing).Unix(),
+	}
+	for _, doc := range []checkinStateFile{doc1, doc2} {
+		for uid, want := range wantPlan {
+			e := doc.Accounts[uid]
+			if e == nil {
+				t.Fatalf("%s missing", uid)
+			}
+			if e.PlanAt != want {
+				t.Errorf("%s plan_at=%d want %d (按 PlanAt/uid 确定性分配)", uid, e.PlanAt, want)
+			}
+			if e.RetryAt != 0 {
+				t.Errorf("%s retry_at=%d want 0 (RetryAt<=PlanAt 重排清零)", uid, e.RetryAt)
+			}
+		}
 	}
 }

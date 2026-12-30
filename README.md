@@ -73,7 +73,7 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | 🔄 **多账号池** | 快过期积分加权 + 成本分层 + 加权随机选号，Top-5 候选 + 防惊群 |
 | 🛡️ **熔断与冷却** | 429 软冷却 600s 起指数退避（封顶 `soft_rate_max`）、404 固定 60s 短冷却、402 硬冷却至次日 04:00、连续失败熔断、在途租约限流 |
 | 🧲 **会话粘性** | 同一会话（`conversation_id`）尽量绑定同一账号，TTL 滚动续期，失败自动解绑，可镜像 Redis 防重启丢失 |
-| ⏰ **定时任务** | 签到（09/21 点，末尾自动跑**连登管家**：兑换已解锁档位 + 抽完抽奖次数）+ 活跃上报（10 点，点亮连登 / 解锁领养 + streak 自检）+ 猫猫旅行（09/21 点，独立排程）+ token 保活（22 点），四类独立开关 |
+| ⏰ **定时任务** | 签到（默认每日北京时间 08:00–09:30 每号随机首签，09:30–10:00 失败补试一次；新增个人号入池异步立即尝试；末尾自动跑**连登管家**：兑换已解锁档位 + 抽完抽奖次数）+ 活跃上报（10 点，点亮连登 / 解锁领养 + streak 自检）+ 猫猫旅行（09/21 点，独立排程）+ token 保活（22 点），四类独立开关 |
 | ⚡ **流式 + 非流式** | 出站强制 `stream:true`；SSE 帧按规范白名单重建；非流式由本地聚合为单响应 |
 | 🧠 **推理模型兼容** | DeepSeek 思维链注入（`thinking.type=enabled` + 默认档）、`reasoning_content` 多轮回填、effort 档位自动降级 |
 | 🔍 **联网搜索** | `POST /v1/search/messages` 把上游 `/agenttool/v1/search` 包成 Anthropic Messages 兼容形态（DSH 等客户端的搜索 provider 零改动接入）；复用账号池选号 / 在途租约 / token 刷新 / 错误冷却，出站请求头对齐官方客户端 |
@@ -213,7 +213,7 @@ flowchart LR
         H --> S
         P["账号池\n快过期加权 · 成本分层 · 熔断 · 冷却 · 租约"] --> U
         S["会话粘性路由"] -.绑定镜像.-> REDIS
-        T["定时调度\n签到 09/21 · 旅行 09/21 · 活跃 10 · 保活 22"] --> P
+        T["定时调度\n签到 08:00–09:30 随机 · 旅行 09/21 · 活跃 10 · 保活 22"] --> P
         U["上游 Client\nChatHTTP 流式 · 短 RPC"]
     end
 
@@ -389,7 +389,8 @@ curl -s http://localhost:7863/v1/search/messages \
 | `prompt_sample.enabled` | `false` | **诊断用**大前缀未命中采样：`prompt_tokens ≥ min_prompt_tokens`（缺省 8000）且整段未命中时，把**入站请求体**截断落盘（缺省 32KiB / 每日 200 条 / 保留 3 天，目录缺省 `state_file` 同级的 `prompt-samples/`），用于离线评估「压缩大前缀」的收益（重复字节占比）与「开头动态段」问题。只读快照，不参与转发、**不影响上游前缀缓存**；样本含客户端原文，建议排障时短期开启 |
 | `cooldown.soft_rate` | `600s` | 软限流（429 / 限流文案）冷却基数；同一账号连续触发按 2 倍指数退避 |
 | `cooldown.soft_rate_max` | `2h` | 软冷却指数退避封顶 |
-| `schedule.checkin_hours` | `[9, 21]` | 每日本地时区整点签到 + 余额查询解冻。空数组 / `null` = 未配置回落默认（不是禁用） |
+| `schedule.checkin_hours` | `[9]` | 整点回退模式的签到时点（**仅当 `schedule.checkin_random_enabled=false` 时生效**，按服务器本地时区整点签到 + 余额查询解冻）；默认不再排晚上 21 点。空数组 / `null` = 未配置回落默认（不是禁用） |
+| `schedule.checkin_random_enabled` | `true` | **每日上午随机签到**（默认开启）：固定按**北京时间 UTC+8** 每天 `08:00–09:30` 为每个个人号（CN/global 均可，企业号跳过）独立随机首签，失败在 `09:30–10:00` 补试一次（至少间隔 30 秒，每号每天自动尝试最多 2 次）；开启时忽略 `checkin_hours` 整点签到，关闭则回退整点模式。当天计划与结果保存在 `state_file` 同目录 `checkin-random.json`（权限 0600，重启不重摇）。新增/登录/导入的个人账号入池后会**异步立即尝试签到一次**（企业号只刷额度；已签或已尝试过的号当天去重；`checkin_enabled=false` 时不签到只刷余额）；此立即尝试不受本开关影响 |
 | `schedule.travel_hours` | `[9, 21]` | 每日本地时区整点推进猫猫旅行状态机（领养 / 派出 / 领奖） |
 | `schedule.activity_hours` | `[10]` | 每日本地时区整点对话活跃上报（点亮连登 + 解锁 `first_buddy`） |
 | `schedule.keepalive_hours` | `[22]` | 每日本地时区整点刷新 token 保活 |
@@ -518,7 +519,7 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 
 | 分类 | 触发条件 | 账号处置 | 恢复 |
 |---|---|---|---|
-| 余额不足 | HTTP 402 / body 含余额关键词 | 硬冷却到**次日 04:00**（本地时区） | 签到（09/21 点）余额恢复自动解冻 |
+| 余额不足 | HTTP 402 / body 含余额关键词 | 硬冷却到**次日 04:00**（本地时区） | 签到（每日上午随机 / 新增号立即尝试）余额恢复自动解冻 |
 | 频控 | HTTP 429 / 限流文案（不限状态码） | 软冷却 `soft_rate`（600s 起，连续触发指数退避，封顶 `soft_rate_max`）。**`code 6004`（模型级）带「将在 … 重置」时**冷却到上游重置墙钟并豁免切模型（见[常见问题](#429-code6004模型级限流的冷却语义)） | 到期自动恢复 / 成功清零退避 |
 | Session 失效 | body 含 `Offline user session not found` / `12153` | **连续 3 次**才永久禁用（一次 12153 多为临时抖动：网络 / 闪断 / refresh 竞态）；刷新成功 / 任意成功 / 手工复活清计数 | 人工重新登录（`login.sh`）或 `Revive` 复活 |
 | 账号被限制 | 业务码 `11140` + `request illegal`（双条件，模型级 11140 限流不算） | 禁用当前号（需官方申诉）；**连坐闸**：60s 滑动窗内按域累计不同 UID 命中达阈值（小池即停），该域暂停换号并短暂退避（60s 起翻倍封顶 10m），退避期内 503 `account_restricted_cooldown` 快速失败不打上游 | 域退避到期自动解除；账号人工申诉后 `Revive` |
@@ -566,11 +567,11 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 
 ### 定时任务
 
-五类任务各自独立排程、各有开关，互不影响。容器时区由 `TZ` 控制（compose 默认 `Asia/Shanghai`）。
+五类任务各自独立排程、各有开关，互不影响。容器时区由 `TZ` 控制（compose 默认 `Asia/Shanghai`）；签到随机模式固定按北京时间（UTC+8）调度，不受容器时区影响。
 
 | 任务 | 开关（默认 true） | 时刻（默认） | 行为 |
 |---|---|---|---|
-| 签到 | `schedule.checkin_enabled` | `checkin_hours` `[9, 21]` 整点 | 签到 + 余额查询；余额恢复则解冻冷却账号。**末尾追加连登管家**（见下） |
+| 签到 | `schedule.checkin_enabled` | 默认北京时间 `08:00–09:30` 每号随机（`09:30–10:00` 失败补试一次）；`checkin_random_enabled=false` 时回退 `checkin_hours` `[9]` 整点 | 签到 + 余额查询；余额恢复则解冻冷却账号。**追加连登管家**（见下；整点模式跑完签到后触发，随机模式在全部号落定后或北京时间 10:30 兜底触发一次）；新增/登录/导入个人号入池后异步立即尝试一次（企业号跳过，`checkin_enabled=false` 时只刷余额） |
 | 活跃上报 | `schedule.activity_enabled` | `activity_hours` `[10]` 整点 | 对话活跃上报（`chat_request_send` 事件，必须含 `userId`）；点亮连登 + 解锁 `first_buddy`；每号每天 1 次 |
 | 猫猫旅行 | `schedule.travel_enabled` | `travel_hours` `[9, 21]` 整点 | 独立排程：无猫领养 / `idle` 派出 / `arrived` 领奖 |
 | 保活 | `schedule.keepalive_enabled` | `keepalive_hours` `[22]` 整点 | 全账号刷新 token；session 失效**连续 3 次**才自动禁用 |
@@ -629,7 +630,7 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 
 - **空数组与 `null` 表示「未配置 → 回落默认」**，不是「禁用」；真正关闭请用 `*_enabled: false`
 - **禁用不会擦除小时配置**：`*_hours` 原样保留，改回 `true` 即恢复原时点；小时值必须是 0-23，非法值启动即报错
-- 关签到会把「余额恢复即解冻」一起关掉，被硬冷却的账号只能等次日 04:00 自然到期
+- 关签到会把定时签到与「余额恢复即解冻」一起关掉，被硬冷却的账号只能等次日 04:00 自然到期；新增/登录/导入个人号仍会异步刷一次余额
 
 #### 活跃上报（独立排程）
 

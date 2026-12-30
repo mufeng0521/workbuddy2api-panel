@@ -13,6 +13,7 @@ package panel
 import (
 	"encoding/json"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -83,9 +84,12 @@ type Panel struct {
 	logs    *Ring
 
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
-	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
+	// 完成后保留结果缓存（done=true + result），按 loginTTL 超时回收；面板常驻进程，容量天然有界。
 	loginMu sync.Mutex
 	logins  map[string]loginSession
+	// loginInflight per-state 单飞：同一 state 的并发 poll 只允许一个实际执行
+	// （auth/token、login/account、落盘与后台收尾），其余等待并复用结果。
+	loginInflight map[string]*loginInflightCall
 
 	// taskMu/taskLocks 一键完成任务的 per-account 互斥：同一账号的任务动作
 	// （单任务 / 全量）同时只允许一条在跑。重复点击直接返回 409"仍在执行"，
@@ -101,6 +105,16 @@ type Panel struct {
 	// keepaliveStarted 手动「立即保活」防连点：面板按钮连点只在后台起一个
 	// RunKeepaliveNow 协程，完成后复位；调度器侧另有 keepaliveMu 防与定时轮叠加。
 	keepaliveStarted atomic.Bool
+	// checkinAllRunning 手动「全部签到」防连点：同一时刻只允许一个 RunCheckinNow 在跑。
+	checkinAllRunning atomic.Bool
+
+	// addTaskMu/addTasks 新号入池后台收尾（激活/trial/签到/刷余额）防重入：
+	// 同一 uid 已有任务在跑时直接跳过，避免登录重放/导入重复触发并发打上游。
+	addTaskMu sync.Mutex
+	addTasks  map[string]bool
+
+	// importGapFn 批量导入后台任务账号间的随机间隔（默认 2s~6s，测试可置 0）。
+	importGapFn func() time.Duration
 }
 
 // tryLockAccount 尝试锁定账号的任务执行；已在执行返回 false。
@@ -132,10 +146,18 @@ func (p *Panel) unlockAccount(uid string) {
 // 防止"开了添加账号弹窗就走开"的会话永久滞留。
 const loginTTL = 15 * time.Minute
 
-// loginSession 进行中的 OAuth 会话：创建时刻 + realm（cn/global，用于落盘与端点切换）。
+// loginSession OAuth 会话：创建时刻 + realm（cn/global，用于落盘与端点切换）
+// + 完成态缓存（done/result，供二次轮询幂等返回，避免 404 误导重复添加）。
 type loginSession struct {
 	created time.Time
 	realm   string // "cn" / "global"，缺省 cn
+	done    bool
+	result  map[string]any
+}
+
+// loginInflightCall 同一 OAuth state 在途 poll 的单飞凭据（doneCh 关闭唤醒等待者）。
+type loginInflightCall struct {
+	doneCh chan struct{}
 }
 
 // New 构建面板。
@@ -144,11 +166,14 @@ func New(cfg Config) *Panel {
 		cfg.RedisMode = "noop"
 	}
 	p := &Panel{
-		cfg:     cfg,
-		mux:     http.NewServeMux(),
-		started: time.Now(),
-		logs:    NewRing(500),
-		logins:  map[string]loginSession{},
+		cfg:           cfg,
+		mux:           http.NewServeMux(),
+		started:       time.Now(),
+		logs:          NewRing(500),
+		logins:        map[string]loginSession{},
+		loginInflight: map[string]*loginInflightCall{},
+		addTasks:      map[string]bool{},
+		importGapFn:   func() time.Duration { return time.Duration(2+rand.IntN(5)) * time.Second },
 	}
 	p.routes()
 	return p
@@ -387,8 +412,8 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"model_locks": p.cfg.Pool.ModelLockView(),
 		// 到期提醒快照的节奏与年龄：界面轮询是 5 秒级，但卡片数据只随余额后台刷新
 		// 更新（默认每 5 分钟）——把这两个数透出，前端才能如实标注「x 分钟前更新」。
-		"balance_refresh_sec":    p.balanceRefreshSec(),
-		"balance_refreshed_at":   p.balanceRefreshedAt(),
+		"balance_refresh_sec":  p.balanceRefreshSec(),
+		"balance_refreshed_at": p.balanceRefreshedAt(),
 	})
 }
 
@@ -758,16 +783,36 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	// 前端对企业号不渲染「签到」按钮；此处是 API 侧防御（外部脚本/旧缓存前端仍可能调用）。
 	if a.IsEnterprise() {
 		checkinMsg = "企业账号无签到体系（已跳过签到，仅刷新额度）"
-	} else if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-		checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
-		// 幂等拒绝同样是「今日已签」，标记后按钮显示「已签」。
-		if upstream.IsAlreadyCheckin(err) {
-			p.cfg.Pool.NoteCheckinDone(uid)
-			checkinDone = true
-		}
 	} else {
-		p.cfg.Pool.NoteCheckinDone(uid)
-		checkinDone = true
+		proceed := true
+		if p.cfg.Scheduler != nil {
+			// 与随机计划/立即尝试/RunCheckinNow 共用同一张 inflight 互斥表：
+			// 该号正在签到中时不重复发上游请求，仅刷新余额并返回。
+			if !p.cfg.Scheduler.TryBeginAccountCheckin(uid) {
+				proceed = false
+				checkinMsg = "该账号正在签到中，本次未重复发起"
+				if st, ok := p.cfg.Pool.Status(uid); ok {
+					checkinDone = st.CheckinDone
+				}
+			} else {
+				defer p.cfg.Scheduler.EndAccountCheckin(uid)
+			}
+		}
+		if proceed {
+			// 跨零点防护：请求前先取北京时间自然日，完成后按请求日标记（而非完成时刻）。
+			reqDay := pool.CheckinDayNow()
+			if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+				checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
+				// 幂等拒绝同样是「今日已签」，标记后按钮显示「已签」。
+				if upstream.IsAlreadyCheckin(err) {
+					p.cfg.Pool.NoteCheckinDoneOn(uid, reqDay)
+					checkinDone = true
+				}
+			} else {
+				p.cfg.Pool.NoteCheckinDoneOn(uid, reqDay)
+				checkinDone = true
+			}
+		}
 	}
 	resp := map[string]any{"ok": true, "checkin_done": checkinDone}
 	if a.IsEnterprise() {
@@ -776,14 +821,28 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	if checkinMsg != "" {
 		resp["checkin_message"] = checkinMsg
 	}
-	remain, total, expiring, earliestAt, earliestRemaining, buckets, err := p.cfg.Upstream.UserResourceSnapshot(a, p.expiringSoonWindow())
+	remain, total, err := p.refreshAccountCredits(a)
 	if err != nil {
 		resp["balance_error"] = err.Error()
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	p.cfg.Pool.ReenableIfCredits(uid, remain, total)
-	p.cfg.Pool.SetCreditsSnapshot(uid, pool.CreditsSnapshot{
+	resp["credits"] = remain
+	resp["credits_total"] = total
+	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// refreshAccountCredits 查一次完整余额快照（含到期批次与快过期窗口）并写回池：
+// ReenableIfCredits 解冻 + SetCreditsSnapshot 同口径。accountCheckin 与新号后台收尾共用。
+func (p *Panel) refreshAccountCredits(a *auth.Auth) (remain, total int64, err error) {
+	remain, total, expiring, earliestAt, earliestRemaining, buckets, err :=
+		p.cfg.Upstream.UserResourceSnapshot(a, p.expiringSoonWindow())
+	if err != nil {
+		return 0, 0, err
+	}
+	p.cfg.Pool.ReenableIfCredits(a.UID, remain, total)
+	p.cfg.Pool.SetCreditsSnapshot(a.UID, pool.CreditsSnapshot{
 		Remain:            remain,
 		Total:             total,
 		Expiring:          expiring,
@@ -791,10 +850,115 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		EarliestRemaining: earliestRemaining,
 		ExpiryBuckets:     poolExpiryBuckets(buckets),
 	})
-	resp["credits"] = remain
-	resp["credits_total"] = total
-	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
-	writeJSON(w, http.StatusOK, resp)
+	return remain, total, nil
+}
+
+// tryBeginAddTask 新号后台收尾防重入：同一 uid 同时只允许一个收尾任务在跑。
+func (p *Panel) tryBeginAddTask(uid string) bool {
+	p.addTaskMu.Lock()
+	defer p.addTaskMu.Unlock()
+	if p.addTasks == nil {
+		p.addTasks = map[string]bool{}
+	}
+	if p.addTasks[uid] {
+		return false
+	}
+	p.addTasks[uid] = true
+	return true
+}
+
+// endAddTask 释放新号后台收尾防重入标记（与 tryBeginAddTask 配对）。
+func (p *Panel) endAddTask(uid string) {
+	p.addTaskMu.Lock()
+	delete(p.addTasks, uid)
+	p.addTaskMu.Unlock()
+}
+
+// importGap 批量导入后台任务账号间的间隔：默认随机 2s~6s（防齐射）；
+// 测试可通过 importGapFn 置 0 避免等待。
+func (p *Panel) importGap() time.Duration {
+	if p.importGapFn != nil {
+		return p.importGapFn()
+	}
+	return time.Duration(2+rand.IntN(5)) * time.Second
+}
+
+// completeGlobalNewAccount global 新号注册激活 + trial 领取（幂等）。
+// tag 仅用于日志区分来源（登录/导入）。
+func (p *Panel) completeGlobalNewAccount(a *auth.Auth, tag string) {
+	if a == nil || p.cfg.Upstream == nil {
+		return
+	}
+	// 注册激活（幂等）：region required 时自动补地区（白名单首个，HK）后重新激活。
+	// 失败不阻断登录/导入结果（auth 已落盘），只记日志。
+	if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
+		log.Printf("%s 注册激活 uid=%s: %v", tag, a.UID, err)
+	} else if activated {
+		log.Printf("%s 注册激活 uid=%s 完成", tag, a.UID)
+	}
+	// trial 加油包（幂等 14051 = 已领过，非错误）。
+	if claimed, err := p.cfg.Upstream.ClaimTrial(a); err != nil {
+		log.Printf("%s trial uid=%s: %v", tag, a.UID, err)
+	} else if claimed {
+		log.Printf("%s trial uid=%s 已领", tag, a.UID)
+	}
+}
+
+// triggerNewAccountCheckin 新号入池后的后台签到/刷余额统一入口（login 与 import 共用）。
+//
+// 企业版无签到体系：只刷新额度；个人号优先交给调度器的 NoteAddedPersonalAccount
+// （异步串行 + 去重 + NoteCheckinDone + 余额刷新由调度器统一负责），
+// 无调度器时降级为本地 DailyCheckin + 刷余额兜底。
+func (p *Panel) triggerNewAccountCheckin(a *auth.Auth) {
+	if a == nil || p.cfg.Pool == nil || p.cfg.Upstream == nil {
+		return
+	}
+	if a.IsEnterprise() {
+		if _, _, err := p.refreshAccountCredits(a); err != nil {
+			log.Printf("panel: 企业号余额刷新 uid=%s: %v", a.UID, err)
+		}
+		return
+	}
+	if p.cfg.Scheduler != nil {
+		p.cfg.Scheduler.NoteAddedPersonalAccount(a.UID, a)
+		return
+	}
+	// 无调度器降级路径：本地立即签到一次并刷余额。
+	if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+		if upstream.IsAlreadyCheckin(err) {
+			p.cfg.Pool.NoteCheckinDone(a.UID)
+			log.Printf("panel: 新号签到 uid=%s: 今天已签到（幂等）", a.UID)
+		} else {
+			log.Printf("panel: 新号签到 uid=%s: %v", a.UID, err)
+		}
+	} else {
+		p.cfg.Pool.NoteCheckinDone(a.UID)
+		log.Printf("panel: 新号签到 uid=%s: 签到成功", a.UID)
+	}
+	if _, _, err := p.refreshAccountCredits(a); err != nil {
+		log.Printf("panel: 新号余额刷新 uid=%s: %v", a.UID, err)
+	}
+}
+
+// finishAddedAccount 新号后台收尾：防重入 → 重新取池内凭证 → global 激活+trial →
+// 签到/刷余额。loginPoll 与 importCockpit 的后台 goroutine 共用。
+func (p *Panel) finishAddedAccount(uid, realm, globalLogTag string) {
+	if !p.tryBeginAddTask(uid) {
+		log.Printf("panel: 新号后台收尾已在执行 uid=%s，跳过重复触发", uid)
+		return
+	}
+	defer p.endAddTask(uid)
+	if p.cfg.Pool == nil {
+		return
+	}
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		return
+	}
+	if realm == "global" || a.IsGlobal() {
+		p.completeGlobalNewAccount(a, globalLogTag)
+	}
+	p.triggerNewAccountCheckin(a)
 }
 
 // accountBalance 单号余额刷新：更新余额与到期快照，不触碰冷却状态。
@@ -854,8 +1018,15 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	go p.cfg.Scheduler.RunCheckinNow()
-	log.Printf("panel: 手动全量签到已触发（含猫猫旅行）")
+	if !p.checkinAllRunning.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": false, "message": "全量签到正在执行中，请稍候"})
+		return
+	}
+	go func() {
+		defer p.checkinAllRunning.Store(false)
+		p.cfg.Scheduler.RunCheckinNow()
+	}()
+	log.Printf("panel: 手动全量签到已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
 

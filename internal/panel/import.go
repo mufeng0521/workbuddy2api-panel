@@ -15,23 +15,25 @@ import (
 
 // cockpitAccount 映射 cockpit tools 导出格式的单个账号。
 type cockpitAccount struct {
-	ID            string `json:"id"`
-	Email         string `json:"email"`
-	UID           string `json:"uid"`
-	Nickname      string `json:"nickname"`
-	AccessToken   string `json:"access_token"`
-	RefreshToken  string `json:"refresh_token"`
-	TokenType     string `json:"token_type"`
-	ExpiresAt     int64  `json:"expires_at"`
-	Domain        string `json:"domain"`
-	DosageNotify  string `json:"dosage_notify_code"`
-	PaymentType   string `json:"payment_type"`
-	Status        string `json:"status"`
-	UsageUpdatedAt int64 `json:"usage_updated_at"`
-	LastCheckin   int64  `json:"last_checkin_time"`
-	CheckinStreak int    `json:"checkin_streak"`
-	CreatedAt     int64  `json:"created_at"`
-	LastUsed      int64  `json:"last_used"`
+	ID                string `json:"id"`
+	Email             string `json:"email"`
+	UID               string `json:"uid"`
+	Nickname          string `json:"nickname"`
+	EnterpriseID      string `json:"enterprise_id"`
+	EnterpriseIDCamel string `json:"enterpriseId"`
+	AccessToken       string `json:"access_token"`
+	RefreshToken      string `json:"refresh_token"`
+	TokenType         string `json:"token_type"`
+	ExpiresAt         int64  `json:"expires_at"`
+	Domain            string `json:"domain"`
+	DosageNotify      string `json:"dosage_notify_code"`
+	PaymentType       string `json:"payment_type"`
+	Status            string `json:"status"`
+	UsageUpdatedAt    int64  `json:"usage_updated_at"`
+	LastCheckin       int64  `json:"last_checkin_time"`
+	CheckinStreak     int    `json:"checkin_streak"`
+	CreatedAt         int64  `json:"created_at"`
+	LastUsed          int64  `json:"last_used"`
 }
 
 // importCockpit 接收 cockpit tools 导出的 JSON 文件，批量导入账号到池中。
@@ -71,6 +73,7 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 
 	var total, imported, skipped int
 	var errs []string
+	var added []string
 
 	for _, acc := range accounts {
 		uid := strings.TrimSpace(acc.UID)
@@ -100,6 +103,10 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(nickname) == "" {
 			nickname = acc.Email
 		}
+		enterpriseID := strings.TrimSpace(acc.EnterpriseID)
+		if enterpriseID == "" {
+			enterpriseID = strings.TrimSpace(acc.EnterpriseIDCamel)
+		}
 
 		a := &auth.Auth{
 			AccessToken:  at,
@@ -107,6 +114,7 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			ExpiresAt:    expiresAt,
 			Domain:       acc.Domain,
 			UID:          uid,
+			EnterpriseID: enterpriseID,
 			Nickname:     nickname,
 			FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", uid)),
 		}
@@ -129,28 +137,7 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 
 		p.cfg.Pool.Add(a)
 		p.cfg.Pool.Revive(uid)
-
-		// 顺带签到/激活（幂等；失败仅记日志，不阻断导入）。
-		if realm == "global" {
-			if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
-				log.Printf("panel: import global 注册激活 uid=%s: %v", uid, err)
-			} else if activated {
-				log.Printf("panel: import global 注册激活 uid=%s 完成", uid)
-			}
-			if claimed, err := p.cfg.Upstream.ClaimTrial(a); err != nil {
-				log.Printf("panel: import global trial uid=%s: %v", uid, err)
-			} else if claimed {
-				log.Printf("panel: import global trial uid=%s 已领", uid)
-			}
-		} else {
-			if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-				log.Printf("panel: import checkin uid=%s: %v", uid, err)
-			}
-		}
-		if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
-			p.cfg.Pool.ReenableIfCredits(uid, rm, tt)
-		}
-
+		added = append(added, uid)
 		imported++
 	}
 
@@ -163,6 +150,28 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		"skipped":  skipped,
 		"errors":   errs,
 	})
+	if len(added) > 0 {
+		// 后台串行处理这批新号（不依赖 HTTP request ctx）：避免同步逐个打上游
+		// 拖慢导入响应，账号间随机间隔防齐射。
+		go p.processImportedAccounts(added)
+	}
+}
+
+// processImportedAccounts 后台串行处理导入的新号：global 激活+trial、个人号签到+刷余额，
+// 账号间保留随机间隔（importGap）防齐射。
+func (p *Panel) processImportedAccounts(uids []string) {
+	for i, uid := range uids {
+		realm := "cn"
+		if a := p.cfg.Pool.AuthByUID(uid); a != nil && a.IsGlobal() {
+			realm = "global"
+		}
+		p.finishAddedAccount(uid, realm, "panel: import global")
+		if i < len(uids)-1 {
+			if gap := p.importGap(); gap > 0 {
+				time.Sleep(gap)
+			}
+		}
+	}
 }
 
 // validImportUID 校验导入 uid 是否可用于拼文件名（同 login.go validUID 口径）。

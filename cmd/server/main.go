@@ -33,7 +33,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.13.3-panel"
+const appVersion = "1.14.0-panel"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -206,11 +206,14 @@ func main() {
 		// 快过期积分优先消耗：签到/余额刷新按此窗口分桶（issue:积分过期）。
 		ExpiringSoonWindow: cfg.ExpiringSoonDur,
 		CheckinDisabled:    !cfg.Schedule.CheckinEnabled,
-		TravelDisabled:     !cfg.Schedule.TravelEnabled,
-		ActivityDisabled:   !cfg.Schedule.ActivityEnabled,
-		KeepaliveDisabled:  !cfg.Schedule.KeepaliveEnabled,
-		BlackcatDisabled:   !cfg.Schedule.BlackcatEnabled,
-		GrowthDisabled:     !cfg.Schedule.GrowthEnabled,
+		// 每日上午随机签到（默认开启）+ 状态文件（与 state 同目录）。
+		CheckinRandomEnabled: cfg.Schedule.CheckinRandomEnabled,
+		CheckinStateFile:     stateSibling(cfg.StateFile, "checkin-random.json"),
+		TravelDisabled:       !cfg.Schedule.TravelEnabled,
+		ActivityDisabled:     !cfg.Schedule.ActivityEnabled,
+		KeepaliveDisabled:    !cfg.Schedule.KeepaliveEnabled,
+		BlackcatDisabled:     !cfg.Schedule.BlackcatEnabled,
+		GrowthDisabled:       !cfg.Schedule.GrowthEnabled,
 		// 保号类四任务是否覆盖禁用账号（缺省 false = 禁用即跳过，保持既有行为）。
 		IncludeDisabledInTasks: cfg.Schedule.IncludeDisabledInTasks,
 		// 严格企业切换会话门控（缺省 false = 个人号即便带 enterprise_switch 也照常做成长任务）。
@@ -219,8 +222,10 @@ func main() {
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
 		log.Printf("签到已禁用（schedule.checkin_enabled=false）")
+	case cfg.Schedule.CheckinRandomEnabled:
+		log.Printf("签到已启用：每日北京时间 08:00–09:30 每号随机签到（失败 09:30–10:00 补试），新增个人账号立即尝试")
 	default:
-		log.Printf("签到已启用：%v 点（签到 + 余额查询解冻）", cfg.Schedule.CheckinHours)
+		log.Printf("签到已启用（整点回退模式）：%v 点（签到 + 余额查询解冻）", cfg.Schedule.CheckinHours)
 	}
 	switch {
 	case !cfg.Schedule.TravelEnabled:
@@ -391,6 +396,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go sch.Run(ctx)
+	go sch.StartRandomCheckin(ctx)
 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
 	sch.StartTaskSweep(ctx, cfg.TaskSweepInterval)
 
@@ -603,6 +609,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	sch.SetTaskSweepInterval(newCfg.TaskSweepInterval)
 	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
 	sch.SetStrictEnterpriseSessionGate(newCfg.Features.StrictEnterpriseSessionGate)
+	sch.SetCheckinRandomEnabled(newCfg.Schedule.CheckinRandomEnabled)
 
 	return restartRequiredFields(newCfg), nil
 }

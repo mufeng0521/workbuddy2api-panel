@@ -87,12 +87,17 @@ type Config struct {
 	} `json:"cooldown"`
 
 	Schedule struct {
-		CheckinHours   []int `json:"checkin_hours"`   // [9,21]
+		CheckinHours   []int `json:"checkin_hours"`   // [9]
 		TravelHours    []int `json:"travel_hours"`    // [9,21]
 		ActivityHours  []int `json:"activity_hours"`  // [10]
 		KeepaliveHours []int `json:"keepalive_hours"` // [22]
 		BlackcatHours  []int `json:"blackcat_hours"`  // [23] 夜猫子窗口（23:00–08:00 计数）
 		GrowthHours    []int `json:"growth_hours"`    // [1] 成长任务队列（Sequential 族每日零点解锁，01:00 自动扫描执行）
+		// CheckinRandomEnabled 每日上午随机签到开关，缺省 true。
+		// true = 每日北京时间 08:00–09:30 每号独立随机签到 + 09:30–10:00 失败补试一次
+		//（忽略 checkin_hours 整点签到）；false = 回退 checkin_hours 整点签到。
+		// 新增个人账号立即尝试不受此开关影响（仍受 checkin_enabled 控制）。
+		CheckinRandomEnabled bool `json:"checkin_random_enabled"`
 		// CheckinEnabled/TravelEnabled/ActivityEnabled/KeepaliveEnabled/BlackcatEnabled 显式禁用开关（缺省 true）。
 		//
 		// 为什么用独立 bool 而不是空数组/哨兵值表意"禁用"：
@@ -342,7 +347,7 @@ func Default() *Config {
 	c.PromptSample.MaxBytes = 32768
 	c.PromptSample.MaxPerDay = 200
 	c.PromptSample.RetentionDays = 3
-	c.Schedule.CheckinHours = []int{9, 21}
+	c.Schedule.CheckinHours = []int{9}
 	c.Schedule.TravelHours = []int{9, 21}
 	c.Schedule.ActivityHours = []int{10}
 	c.Schedule.KeepaliveHours = []int{22}
@@ -351,6 +356,7 @@ func Default() *Config {
 	// 开关「缺省 true」靠这几行实现：Load 先取 Default() 再 json.Unmarshal 覆盖，
 	// 键缺席（或为 null）时字段原样保留 true，只有显式 false 才关。
 	c.Schedule.CheckinEnabled = true
+	c.Schedule.CheckinRandomEnabled = true
 	c.Schedule.GrowthEnabled = true
 	c.Schedule.TravelEnabled = true
 	c.Schedule.ActivityEnabled = true
@@ -720,7 +726,7 @@ func (c *Config) normalize() error {
 	// 空数组与 null 反序列化后覆盖掉 Default() 的排程值（键缺席才保留），在此补齐。
 	// 空 = 未配置 → 回落默认；「禁用」一律走 *_enabled=false，两者互不混淆。
 	if len(c.Schedule.CheckinHours) == 0 {
-		c.Schedule.CheckinHours = []int{9, 21}
+		c.Schedule.CheckinHours = []int{9}
 	}
 	if len(c.Schedule.TravelHours) == 0 {
 		c.Schedule.TravelHours = []int{9, 21}

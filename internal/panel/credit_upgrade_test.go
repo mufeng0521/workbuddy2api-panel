@@ -489,9 +489,18 @@ func TestUpgImportNewAccountKeepsOldBaseline(t *testing.T) {
 		t.Fatalf("导入未成功: %s", body)
 	}
 
-	d := upgReadLedger(t, e.ledgerPath)
-	if d.Snapshot["u2"] != 500 {
-		t.Fatalf("新账号应只建基线 500，得到 %+v", d.Snapshot)
+	// 导入后的签到/余额刷新已改为后台异步：轮询等待新账号建基线（超时 3s）。
+	deadline := time.Now().Add(3 * time.Second)
+	var d upgDiskLedger
+	for {
+		d = upgReadLedger(t, e.ledgerPath)
+		if d.Snapshot["u2"] == 500 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待导入新账号后台余额建基线超时，得到 %+v", d.Snapshot)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if len(d.Entries) != 0 {
 		t.Fatalf("导入新账号不应产生流水，得到 %+v", d.Entries)

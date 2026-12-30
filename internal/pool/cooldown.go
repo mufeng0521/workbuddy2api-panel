@@ -70,14 +70,38 @@ func (p *Pool) SetNickname(uid, nickname string) bool {
 	return true
 }
 
+// checkinDayZone 签到自然日固定时区（北京时间 UTC+8），与调度器随机签到的日界一致，
+// 不随服务器本地时区变化（非 UTC+8 服务器在北京时间 00:00–08:00 也不会误判昨天）。
+var checkinDayZone = time.FixedZone("CST", 8*3600)
+
+// checkinDayString 返回 t 所在北京时间自然日（"2006-01-02"）。
+func checkinDayString(t time.Time) string {
+	return t.In(checkinDayZone).Format("2006-01-02")
+}
+
+// CheckinDayNow 返回当前北京时间自然日（YYYY-MM-DD），供面板手动签到按请求日标记已签。
+func CheckinDayNow() string {
+	return checkinDayString(time.Now())
+}
+
 // NoteCheckinDone 标记账号今日已签到（签到成功与上游"今天已签到"幂等拒绝均算）。
-// 记录本地日期，跨零点自然过期；不触碰冷却/禁用状态（签到与冷却域正交）。
+// 记录北京时间（UTC+8）自然日，跨零点自然过期；不触碰冷却/禁用状态（签到与冷却域正交）。
 func (p *Pool) NoteCheckinDone(uid string) {
+	p.NoteCheckinDoneOn(uid, checkinDayString(time.Now()))
+}
+
+// NoteCheckinDoneOn 以指定北京时间自然日（"2006-01-02"）标记签到完成。
+// 只允许日期向前推进（day > 已记录日期才覆盖）：跨零点返回的旧日请求不会把今天
+// 误标已签，旧日期回写也不会覆盖今天；day 为空时忽略。
+func (p *Pool) NoteCheckinDoneOn(uid string, day string) {
+	day = strings.TrimSpace(day)
+	if day == "" {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		day := time.Now().Format("2006-01-02")
-		if e.lastCheckinDay != day {
+		if day > e.lastCheckinDay {
 			e.lastCheckinDay = day
 			p.dirty.Store(true)
 		}

@@ -63,8 +63,13 @@ func TestCheckinDoneExpiredYesterday(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
-	raw = []byte(strings.Replace(string(raw), time.Now().Format("2006-01-02"), yesterday, 1))
+	today := checkinDayString(time.Now())
+	todayT, err := time.ParseInLocation("2006-01-02", today, checkinDayZone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yesterday := todayT.AddDate(0, 0, -1).Format("2006-01-02")
+	raw = []byte(strings.Replace(string(raw), today, yesterday, 1))
 	if err := os.WriteFile(fp, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +77,70 @@ func TestCheckinDoneExpiredYesterday(t *testing.T) {
 	p2.Add(&auth.Auth{UID: "u1"})
 	if st, _ := p2.Status("u1"); st.CheckinDone {
 		t.Fatal("昨日签到记录不应显示为今日已签")
+	}
+}
+
+// TestNoteCheckinDoneUsesBeijingDayBoundary 签到日界固定北京时间（UTC+8），
+// 不随服务器本地时区（这里临时设为 UTC）变化；NoteCheckinDoneOn 只允许日期向前推进。
+func TestNoteCheckinDoneUsesBeijingDayBoundary(t *testing.T) {
+	origLocal := time.Local
+	time.Local = time.FixedZone("UTC", 0)
+	t.Cleanup(func() { time.Local = origLocal })
+
+	// 固定瞬间：UTC 2026-12-30 16:30 = 北京 2026-12-31 00:30，日界必须按北京时间。
+	utcInstant := time.Date(2026, 12, 30, 16, 30, 0, 0, time.UTC)
+	if got := checkinDayString(utcInstant); got != "2026-12-31" {
+		t.Fatalf("checkinDayString=%q want 2026-12-31 (北京时间日界)", got)
+	}
+
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.NoteCheckinDone("u1")
+	wantToday := time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
+	p.mu.RLock()
+	gotDay := p.byUID["u1"].lastCheckinDay
+	p.mu.RUnlock()
+	if gotDay != wantToday {
+		t.Fatalf("lastCheckinDay=%q want 北京时间今日 %q", gotDay, wantToday)
+	}
+	if st, _ := p.Status("u1"); !st.CheckinDone {
+		t.Fatal("NoteCheckinDone 后 CheckinDone 应为 true（北京时间日界，time.Local=UTC）")
+	}
+
+	// NoteCheckinDoneOn：写昨天后再写今天、再写昨天不会回退；空日期忽略。
+	p2 := New("")
+	p2.Add(&auth.Auth{UID: "u1"})
+	day := func(offset int) string {
+		tm, err := time.ParseInLocation("2006-01-02", "2026-12-30", checkinDayZone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tm.AddDate(0, 0, offset).Format("2006-01-02")
+	}
+	lastDay := func() string {
+		p2.mu.RLock()
+		defer p2.mu.RUnlock()
+		return p2.byUID["u1"].lastCheckinDay
+	}
+	p2.NoteCheckinDoneOn("u1", day(-1))
+	if got := lastDay(); got != day(-1) {
+		t.Fatalf("首次写入昨天: got %q want %q", got, day(-1))
+	}
+	p2.NoteCheckinDoneOn("u1", day(0))
+	if got := lastDay(); got != day(0) {
+		t.Fatalf("写今天应覆盖昨天: got %q want %q", got, day(0))
+	}
+	p2.NoteCheckinDoneOn("u1", day(-1))
+	if got := lastDay(); got != day(0) {
+		t.Fatalf("再写昨天不得回退: got %q want %q", got, day(0))
+	}
+	p2.NoteCheckinDoneOn("u1", day(0))
+	if got := lastDay(); got != day(0) {
+		t.Fatalf("重复写今天应保持不变: got %q", got)
+	}
+	p2.NoteCheckinDoneOn("u1", "")
+	if got := lastDay(); got != day(0) {
+		t.Fatalf("空日期应忽略: got %q", got)
 	}
 }
 

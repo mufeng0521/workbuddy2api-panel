@@ -211,7 +211,7 @@ type entry struct {
 	lastErr                  time.Time  // 最近一次错误时间
 	lastSuccess              time.Time  // 最近一次成功时间
 	tokenUsage               TokenUsage // 聊天请求 token 用量摘要（持久化）
-	// lastCheckinDay 最近一次签到成功的本地日期（"2006-01-02"）。签到成功与上游
+	// lastCheckinDay 最近一次签到成功的北京时间（UTC+8）自然日（"2006-01-02"）。签到成功与上游
 	// 幂等拒绝（"今天已签到"）都算；statusOf 据此输出 CheckinDone 供面板按钮显示
 	// 签到/已签。持久化：跨重启不丢当日状态。
 	lastCheckinDay string
@@ -456,7 +456,7 @@ type stateAccount struct {
 	ErrCount       int        `json:"err_count,omitempty"` // 兼容旧文件的迁移源，仅读取
 	LastSuccess    time.Time  `json:"last_success,omitempty"`
 	LastErr        time.Time  `json:"last_err,omitempty"`
-	// LastCheckinDay 最近一次签到成功的本地日期（entry.lastCheckinDay 同源）。
+	// LastCheckinDay 最近一次签到成功的北京时间（UTC+8）自然日（entry.lastCheckinDay 同源）。
 	// 持久化以保留「当日已签」状态：签到后重启，面板按钮不回退成「签到」。
 	LastCheckinDay string     `json:"last_checkin_day,omitempty"`
 	TokenUsage     TokenUsage `json:"token_usage,omitempty"`
