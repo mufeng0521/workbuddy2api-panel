@@ -2324,3 +2324,77 @@ func TestCheckinRandomReloadRescheduleDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// TestBlackcatSkipsDailyLimitReachedAccounts 夜猫子（RunBlackcatNow）按账号日消耗积分
+// 上限门控：达当日上限的账号跳过整段夜间对话（不发 BlackcatNeed 查询也不发
+// /v2/chat/completions）；未达上限的对照账号必须真实完成夜猫子流程（发 chat + 上报），
+// 证明"跳过"是日上限门控生效而非夜猫子窗口未到或整体空转。
+func TestBlackcatSkipsDailyLimitReachedAccounts(t *testing.T) {
+	restoreClock := nowForNightWindow
+	nowForNightWindow = func() time.Time { return time.Date(2026, 10, 7, 23, 30, 0, 0, time.Local) }
+	t.Cleanup(func() { nowForNightWindow = restoreClock })
+
+	oldDelay := activityAccountDelay
+	activityAccountDelay = 0
+	t.Cleanup(func() { activityAccountDelay = oldDelay })
+
+	var mu sync.Mutex
+	chatUIDs := map[string]int{}
+	needUIDs := map[string]int{}
+	reportUIDs := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid := r.Header.Get("X-User-Id")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/activity/growth/tasks"):
+			mu.Lock()
+			needUIDs[uid]++
+			mu.Unlock()
+			// black_cat 还差 1 次对话（target=1 current=0）。
+			w.Write([]byte(`{"code":0,"msg":"OK","data":{"tasks":[{"task_code":"black_cat","title":"夜猫子","target":1,"current":0,"accept_status":"accepted"}]}}`))
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			mu.Lock()
+			chatUIDs[uid]++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"2\"}}]}\n\ndata: [DONE]\n\n"))
+		case strings.HasSuffix(r.URL.Path, "/v2/report"):
+			mu.Lock()
+			reportUIDs[uid]++
+			mu.Unlock()
+			w.Write([]byte(`{"code":0,"msg":"OK","data":{}}`))
+		default:
+			w.Write([]byte(`{"code":0,"msg":"OK","data":{}}`))
+		}
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u-full", AccessToken: "at-full", RefreshToken: "rt-full", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
+	p.Add(&auth.Auth{UID: "u-ok", AccessToken: "at-ok", RefreshToken: "rt-ok", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
+	if !p.SetDailyCreditLimit("u-full", 10) {
+		t.Fatal("SetDailyCreditLimit(u-full, 10) = false")
+	}
+	p.AddDailyCredit("u-full", 10)
+	if st, _ := p.Status("u-full"); !st.DailyLimitReached {
+		t.Fatalf("前置：u-full 应已达日上限: %+v", st)
+	}
+
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+	s.RunBlackcatNow()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got := chatUIDs["u-full"]; got != 0 {
+		t.Errorf("达日上限账号 u-full 不应发起夜间对话，chat 请求=%d", got)
+	}
+	if got := needUIDs["u-full"]; got != 0 {
+		t.Errorf("达日上限账号 u-full 不应进入 BlackcatNeed 查询，请求=%d", got)
+	}
+	if got := chatUIDs["u-ok"]; got != 1 {
+		t.Errorf("未达上限对照账号 u-ok 应完成 1 次夜间对话，chat 请求=%d", got)
+	}
+	if got := reportUIDs["u-ok"]; got != 1 {
+		t.Errorf("未达上限对照账号 u-ok 应上报 1 次对话事件，report 请求=%d", got)
+	}
+}

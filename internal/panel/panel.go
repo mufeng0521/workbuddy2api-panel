@@ -12,6 +12,7 @@ package panel
 
 import (
 	"encoding/json"
+	"io"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -201,6 +202,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.withAuth(p.accountDisable))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.withAuth(p.accountPause))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.withAuth(p.accountResume))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/daily_limit", p.withAuth(p.accountDailyLimit))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.withAuth(p.accountCheckin))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
@@ -389,19 +391,21 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.StickyCount != nil {
 		sticky = p.cfg.StickyCount()
 	}
+	dailyLimitCN, dailyLimitGlobal := p.cfg.Pool.DailyCreditLimits()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":         p.cfg.Version,
-		"uptime_sec":      int(time.Since(p.started).Seconds()),
-		"auth_required":   p.apiKey() != "",
-		"redis_mode":      p.cfg.RedisMode,
-		"sticky_sessions": sticky,
-		"total":           total,
-		"healthy":         healthy,
-		"cooling":         cooling,
-		"disabled":        disabled,
-		"paused":          paused,
-		"in_flight_full":  inFlightFull,
-		"accounts":        p.cfg.Pool.List(),
+		"version":               p.cfg.Version,
+		"daily_credit_defaults": map[string]int64{"cn": dailyLimitCN, "global": dailyLimitGlobal},
+		"uptime_sec":            int(time.Since(p.started).Seconds()),
+		"auth_required":         p.apiKey() != "",
+		"redis_mode":            p.cfg.RedisMode,
+		"sticky_sessions":       sticky,
+		"total":                 total,
+		"healthy":               healthy,
+		"cooling":               cooling,
+		"disabled":              disabled,
+		"paused":                paused,
+		"in_flight_full":        inFlightFull,
+		"accounts":              p.cfg.Pool.List(),
 		// credit_today 每个账号「今天」的获取/消耗积分汇总（uid → {in,out}）。
 		// 数据源 = 积分变动账本（每次真实查到余额与上次比对留痕），零值账号不出现。
 		"credit_today": p.creditToday(),
@@ -765,6 +769,39 @@ func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("panel: resume uid=%s（恢复参与选号）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// accountDailyLimit 设置单号日消耗积分上限：limit>0 自定义、0 跟随全局默认、
+// -1 不限。生效上限按账号域默认（CN/global）解析；回读池状态返回生效值与
+// 单号覆盖原值，前端据此提示。
+func (p *Panel) accountDailyLimit(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	if _, ok := p.cfg.Pool.Status(uid); !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	var req struct {
+		Limit *int64 `json:"limit"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil || req.Limit == nil {
+		writeErr(w, http.StatusBadRequest, "invalid limit（需整数：>0 自定义，0 跟随默认，-1 不限）")
+		return
+	}
+	if *req.Limit < -1 || *req.Limit > 1_000_000 {
+		writeErr(w, http.StatusBadRequest, "limit 超出范围（允许 -1、0 或 1~1000000）")
+		return
+	}
+	if !p.cfg.Pool.SetDailyCreditLimit(uid, *req.Limit) {
+		writeErr(w, http.StatusBadRequest, "设置失败")
+		return
+	}
+	st, _ := p.cfg.Pool.Status(uid)
+	log.Printf("panel: set daily credit limit uid=%s custom=%d effective=%d", uid, st.DailyCreditLimitCustom, st.DailyCreditLimit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                        true,
+		"daily_credit_limit":        st.DailyCreditLimit,
+		"daily_credit_limit_custom": st.DailyCreditLimitCustom,
+	})
 }
 
 // accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），

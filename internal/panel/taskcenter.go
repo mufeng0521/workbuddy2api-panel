@@ -306,6 +306,32 @@ func (p *Panel) RunGrowthQueueOnce() {
 	}
 }
 
+// chatConsumingTaskCodes 成长任务队列里会发起「真实模型对话」（直接消耗上游
+// usage.credit）的任务码 —— 账号达当日消耗上限时跳过，避免日上限只拦主选号
+// 链路、后台队列却绕过直接打 ChatStream / DesktopChatWithExpert 继续扣积分。
+//
+// 认定依据（autotask.go autoActions 表 → 执行函数 → 真实对话调用点）：
+//   - Model_chat_GLM5.2            → runModelChat        → Upstream.ChatStream（autotask.go:838）
+//   - skill_1                      → runSkillFresh       → Upstream.DesktopChatWithExpert（autotask.go:939）
+//   - Expert_lighthouse            → runExpertLighthouse → Upstream.DesktopChatWithExpert（autotask.go:991）
+//   - expert_5 / Expert_team_use_3 → runExpertBatch      → Upstream.DesktopChatWithExpert（autotask.go:1115）
+//   - black_cat                    → runBlackCat         → Upstream.RunNightChats（内部 ChatStream，autotask.go:925）
+//
+// 其余任务（chat_5/RichMeow/Buddy_App/... 纯事件上报、小程序 mini-chat 事件、
+// 签到、领奖）不发起真实模型对话：不消耗积分甚至赚积分（领奖/签到），照常执行，
+// 不被日上限误伤——日上限是「防积分超支」，不是「停掉一切后台任务」。
+var chatConsumingTaskCodes = map[string]bool{
+	"Model_chat_GLM5.2": true,
+	"skill_1":           true,
+	"Expert_lighthouse": true,
+	"expert_5":          true,
+	"Expert_team_use_3": true,
+	"black_cat":         true,
+}
+
+// isChatConsumingTask 报告成长任务码是否会发起真实模型对话（消耗积分）。
+func isChatConsumingTask(code string) bool { return chatConsumingTaskCodes[code] }
+
 // runQueueItems 队列执行主体：按账号分组，账号内串行（per-account 锁），
 // 账号间并发（信号量）。每项结果写回队列状态。
 func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurrency int) {
@@ -343,6 +369,18 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 				uid, kind, code := q.snapshotAt(i)
 				if uid != one.a.UID {
 					continue
+				}
+				// 真实模型对话项执行前实时复查日上限（扫描入队后排队期间，前序任务或
+				// 并发外部请求可能已把该号推到上限）：达上限则跳过，不调用执行器，
+				// 避免后台任务绕过日上限继续消耗真实对话积分。非真实对话项（事件上报/
+				// 签到/领奖等不耗积分或赚积分的任务）不受此门控影响，照常执行。
+				if kind == "growth" && isChatConsumingTask(code) {
+					if st, ok := p.cfg.Pool.Status(uid); ok && st.DailyLimitReached {
+						log.Printf("panel: 队列跳过 uid=%s code=%s：已达日消耗上限（%.2f/%d），不发真实模型对话",
+							uid, code, st.DailyCreditToday, st.DailyCreditLimit)
+						p.queueMarkAt(i, "skipped", "已达日消耗上限，跳过模型对话任务")
+						continue
+					}
 				}
 				p.queueMarkAt(i, "running", "")
 				var msg string

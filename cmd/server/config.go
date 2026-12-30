@@ -285,6 +285,12 @@ type Config struct {
 		// tier 0（免费）/ tier 1（无观测）不受限；签到回血越过 floor 自动恢复。
 		// 默认 0 = 关闭；负值钳 0。
 		CreditFloor int64 `json:"credit_floor"`
+		// DailyCreditLimitCN 日消耗积分上限（CN 域全局默认，默认 400；0 = 不设全局默认上限）。
+		// 按上游 usage.credit 实扣口径累计（北京时间 UTC+8 零点归零），达上限当天不再参与选号。
+		// 单号可在面板卡片单独覆盖（自定义 / 跟随默认 / 不限）。
+		DailyCreditLimitCN int64 `json:"daily_credit_limit_cn"`
+		// DailyCreditLimitGlobal 日消耗积分上限（global 域全局默认，默认 50；0 = 不设全局默认上限）。
+		DailyCreditLimitGlobal int64 `json:"daily_credit_limit_global"`
 		// CrossDomainFallback 裸模型名跨域回退开关（issue #135），默认 false（零回归）。
 		// 开启后：请求模型名不带 realm 前缀时，首选域（cn）选不到可用账号（账号级冷却/
 		// 熔断/在途占满，或该域账号对这个模型 11102 后进入模型级负缓存）会自动改用
@@ -400,6 +406,9 @@ func Default() *Config {
 	// 全冷却兜底探测窗口默认 30s：只探快到期（≤30s）的号，避免每个请求都去打
 	// 注定再吃 429 的深冷却号。
 	c.Pool.FallbackProbeWindow = "30s"
+	// 日消耗积分上限默认：CN 400 / global 50（0 = 不设全局默认上限）。
+	c.Pool.DailyCreditLimitCN = 400
+	c.Pool.DailyCreditLimitGlobal = 50
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
@@ -685,6 +694,14 @@ func (c *Config) normalize() error {
 	// 积分保底：负值钳 0（= 关闭）。0 是合法默认（关闭），无需空值回落。
 	if c.Pool.CreditFloor < 0 {
 		c.Pool.CreditFloor = 0
+	}
+	// 日消耗积分上限：负值钳 0；0 是合法值（不设全局默认上限），不是「归零」，不得覆盖回默认。
+	// 老 config 缺键时由 Load 先取 Default() 再 Unmarshal 自动填 400/50。
+	if c.Pool.DailyCreditLimitCN < 0 {
+		c.Pool.DailyCreditLimitCN = 0
+	}
+	if c.Pool.DailyCreditLimitGlobal < 0 {
+		c.Pool.DailyCreditLimitGlobal = 0
 	}
 	if c.Pool.BreakerThreshold <= 0 {
 		c.Pool.BreakerThreshold = 3

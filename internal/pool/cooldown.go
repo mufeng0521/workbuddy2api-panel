@@ -517,6 +517,9 @@ func (p *Pool) HealthyCountForRealm(realm string) int {
 		if e.disabled || e.paused || !e.healthy(now) {
 			continue
 		}
+		if p.dailyLimitReachedLocked(e, now) {
+			continue // 日消耗达上限：今日不可服务，不计入健康数
+		}
 		n++
 	}
 	return n

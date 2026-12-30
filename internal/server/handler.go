@@ -1115,6 +1115,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		h.cfg.Pool.RecordTokenUsage(uid, delta)
+		// 日消耗积分上限：按上游 usage.credit 实扣口径累计（含失败尝试中上游明确返回的
+		// credit——若上游已扣费也计入，防止超限号靠异常重试继续消耗；无 credit 字段不计）。
+		if hasCredit && credit > 0 {
+			h.cfg.Pool.AddDailyCredit(uid, credit)
+		}
 
 		// 用量时序记录。ok 以「上游是否给了 usage」判定：空 delta 意味着这次尝试
 		// 没拿到任何 token 统计（传输错误 / >=400 / 解析失败），计为失败尝试。

@@ -31,6 +31,12 @@ func (s *Scheduler) RunBlackcatNow() {
 		if st.Disabled || st.Paused {
 			continue
 		}
+		// 日消耗积分已达当日上限的账号不再发起夜间 glm 对话（夜猫子是全任务中直接
+		// 消耗真实对话积分的任务；达到用户设定的日上限即停止一切主动消耗）。
+		if st.DailyLimitReached {
+			log.Printf("blackcat %s: 已达日消耗上限（%.2f/%d），今日跳过夜间对话", logfmt.Label(st.UID, st.Nickname), st.DailyCreditToday, st.DailyCreditLimit)
+			continue
+		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.AccessTokenValue() == "" {
 			continue

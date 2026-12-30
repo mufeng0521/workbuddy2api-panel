@@ -54,6 +54,11 @@ type Pool struct {
 	// 收费与否的判据见 floorBlockedForModel：本地实测台账优先，缺失时用上游目录
 	// 倍率（modelRateOf 注入）兜底，避免「无观测的高价新模型」绕过保底。
 	creditFloor int64
+	// dailyLimitCN / dailyLimitGlobal 按域默认的日消耗积分上限（北京时间日界，
+	// 累计上游 usage.credit）。New 初始化 400 / 50；0 = 该域不设默认上限；
+	// 单号覆盖见 entry.dailyLimitCustom 与 dailylimit.go。SetDailyCreditLimits 热更新。
+	dailyLimitCN     int64
+	dailyLimitGlobal int64
 	// modelRateOf 按 (realm, 模型) 查上游目录积分倍率（"0.79" / "" = 未知）。
 	// 由 main 用 upstream.Client.ModelRate 注入——pool 不依赖 upstream 包（避免
 	// 循环依赖与分层破坏），nil 时倍率兜底不生效（退化为仅本地台账判定）。
@@ -119,6 +124,8 @@ func New(stateFp string) *Pool {
 		// config 显式 "0" 关停（SetCostExploreInterval(0)）。
 		costExploreInterval: defaultCostExploreInterval,
 		exploreLast:         map[string]time.Time{},
+		dailyLimitCN:        400,
+		dailyLimitGlobal:    50,
 	}
 	if stateFp != "" {
 		p.load()

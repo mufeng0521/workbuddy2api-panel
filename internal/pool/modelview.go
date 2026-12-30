@@ -121,7 +121,7 @@ func (p *Pool) ModelLockView() []ModelLockRow {
 			if e.a.Realm() != realm {
 				continue
 			}
-			if e.healthyForModel(now, model) && !p.inFlightFull(e) {
+			if e.healthyForModel(now, model) && !p.inFlightFull(e) && !p.dailyLimitReachedLocked(e, now) {
 				row.Servable++
 			}
 		}

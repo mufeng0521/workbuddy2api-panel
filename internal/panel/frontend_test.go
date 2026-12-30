@@ -1599,7 +1599,7 @@ if ([qrStart, qrEnd, addStart, addEnd].some(v => v < 0) || qrEnd < qrStart || ad
 const nodes = {};
 const mk = id => (nodes[id] = { hidden: true, disabled: false, textContent: '', innerHTML: '' });
 ['btnStartLogin', 'addLoad', 'addErr', 'addUrl', 'addPick', 'addReady', 'btnCopyUrl', 'btnOpenUrl',
- 'addQr', 'addQrBox', 'addQrTip', 'addVeil'].forEach(mk);
+ 'addQr', 'addQrBox', 'addQrTip', 'addQrSub', 'addVeil'].forEach(mk);
 nodes.addVeil.classList = { contains: () => true, add() {}, remove() {} };
 let nextResp = {
   url: 'https://copilot.tencent.com/login?platform=CLI&state=248890d9-bb26-4131-87a7-4ec74d472344',
@@ -1632,6 +1632,7 @@ const settle = async () => {
   await settle();
   const cn = {
     tip: nodes.addQrTip.textContent,
+    sub: nodes.addQrSub.textContent,
     qrShown: nodes.addQrBox.hidden === false,
     hasSvg: nodes.addQr.innerHTML.includes('<svg'),
   };
@@ -1645,6 +1646,7 @@ const settle = async () => {
   await settle();
   const global = {
     tip: nodes.addQrTip.textContent,
+    sub: nodes.addQrSub.textContent,
     qrShown: nodes.addQrBox.hidden === false,
     hasSvg: nodes.addQr.innerHTML.includes('<svg'),
   };
@@ -1681,11 +1683,13 @@ const settle = async () => {
 	var got struct {
 		CN struct {
 			Tip     string `json:"tip"`
+			Sub     string `json:"sub"`
 			QRShown bool   `json:"qrShown"`
 			HasSvg  bool   `json:"hasSvg"`
 		} `json:"cn"`
 		Global struct {
 			Tip     string `json:"tip"`
+			Sub     string `json:"sub"`
 			QRShown bool   `json:"qrShown"`
 			HasSvg  bool   `json:"hasSvg"`
 		} `json:"global"`
@@ -1697,10 +1701,12 @@ const settle = async () => {
 	if err := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil {
 		t.Fatalf("add account QR output=%s decode: %v", out, err)
 	}
-	if !got.CN.QRShown || !got.CN.HasSvg || got.CN.Tip != "微信 / 企业微信扫码授权，或打开下方链接" {
+	if !got.CN.QRShown || !got.CN.HasSvg || got.CN.Tip != "微信 / 企业微信扫码授权" ||
+		got.CN.Sub != "用微信扫码后确认授权，或展开下方链接在浏览器登录" {
 		t.Fatalf("CN 二维码渲染不符: %+v", got.CN)
 	}
-	if !got.Global.QRShown || !got.Global.HasSvg || got.Global.Tip != "手机扫码或在手机浏览器打开链接登录（邮箱/验证码/SSO）" {
+	if !got.Global.QRShown || !got.Global.HasSvg || got.Global.Tip != "扫码或手机浏览器打开链接登录" ||
+		got.Global.Sub != "支持邮箱 / 验证码 / SSO 登录" {
 		t.Fatalf("global 二维码渲染不符: %+v", got.Global)
 	}
 	if got.Overlong.QRShown || !got.Overlong.QREmpty {
@@ -1887,5 +1893,225 @@ const settle = async () => { await Promise.resolve(); await Promise.resolve(); }
 		if !sc.DoneHidden || sc.Counts.TimeoutCalls != 0 || sc.Counts.StopPollCalls != 0 {
 			t.Fatalf("%s 场景迟到响应不应写弹窗/关弹窗: %+v", name, sc)
 		}
+	}
+}
+
+// 账号状态口径：达日上限优先于冷却展示，筛选 chip 计数与卡片 tag 才能一致。
+func TestAppJSAccStateDailyLimit(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; accStateOf test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function accStateOf');
+const end = src.indexOf('function accMatch');
+if (start < 0 || end < 0 || end <= start) throw new Error('accStateOf not found');
+const ctx = {};
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(start, end) + '\nthis.accStateOf = accStateOf;', ctx);
+const cases = [
+  [{ disabled: true }, 0],
+  [{ paused: true }, 0],
+  [{ daily_limit_reached: true }, 0],
+  [{ daily_limit_reached: true, cool_remaining_sec: 10 }, 10],
+  [{}, 10],
+  [{}, 0],
+];
+process.stdout.write(JSON.stringify(cases.map(([s, cool]) => ctx.accStateOf(s, cool))));`
+	f, err := os.CreateTemp(t.TempDir(), "acc-state-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("accStateOf node test failed: %v\n%s", err, out)
+	}
+	var got []string
+	if err := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil {
+		t.Fatalf("accStateOf output=%s decode: %v", out, err)
+	}
+	want := []string{"disabled", "paused", "dlimit", "dlimit", "cool", "ok"}
+	if len(got) != len(want) {
+		t.Fatalf("accStateOf=%v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("accStateOf[%d]=%q want %q（全部: %v）", i, got[i], want[i], got)
+		}
+	}
+}
+
+// 日消耗上限 UI 接线：卡片限额按钮、单号 API 路径、全局默认 CFG_MAP 与表单字段。
+func TestDailyCreditLimitFrontendWiring(t *testing.T) {
+	jsBytes, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(jsBytes)
+	htmlBytes, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+
+	for _, want := range []string{
+		`data-a="daily_limit"`,
+		`encodeURIComponent(u) + '/daily_limit'`,
+		`daily_credit_limit_cn: ['pool', 'daily_credit_limit_cn']`,
+		`daily_credit_limit_global: ['pool', 'daily_credit_limit_global']`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js 缺 %q", want)
+		}
+	}
+	for _, want := range []string{
+		`name="daily_credit_limit_cn"`,
+		`name="daily_credit_limit_global"`,
+		`data-st="dlimit"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("index.html 缺 %q", want)
+		}
+	}
+}
+
+// TestDailyLimitPreviewState 日消耗上限弹窗的纯校验/预览函数：
+// 自定义合法值、达上限警告、空串不得被当成 0、非法非整数拦截、跟随默认与不限模式。
+func TestDailyLimitPreviewState(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; daily limit preview test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function dailyLimitPreviewState(');
+const end = src.indexOf('function dlDefaultLimit(');
+if (start < 0 || end < 0 || end <= start) throw new Error('dailyLimitPreviewState not found');
+const ctx = { Number, String, Math, isNaN, isFinite };
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(start, end) + '\nthis.f = dailyLimitPreviewState;', ctx);
+process.stdout.write(JSON.stringify({
+  customOk: ctx.f('custom', '150', 120.6, 400, 400),
+  customFull: ctx.f('custom', '50', 120.6, 400, 400),
+  customEmpty: ctx.f('custom', '', 10, 400, 400),
+  customSpaces: ctx.f('custom', '   ', 10, 400, 400),
+  customTooBig: ctx.f('custom', '1000001', 10, 400, 400),
+  customZero: ctx.f('custom', '0', 10, 400, 400),
+  customBad: ctx.f('custom', '12.5', 10, 400, 400),
+  def: ctx.f('0', '', 10, 200, 50),
+  unlim: ctx.f('-1', '', 10, 200, 50),
+}));`
+	fp := filepath.Join(t.TempDir(), "daily-limit-preview.cjs")
+	if err := os.WriteFile(fp, []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(node, fp, "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("daily limit preview node test failed: %v\n%s", err, out)
+	}
+	type preview struct {
+		Limit   *int64 `json:"limit"`
+		OK      bool   `json:"ok"`
+		Warn    bool   `json:"warn"`
+		Message string `json:"message"`
+	}
+	var got map[string]preview
+	if err := json.Unmarshal(bytes.TrimSpace(out), &got); err != nil {
+		t.Fatalf("daily limit preview output=%s decode: %v", out, err)
+	}
+	lim := func(p preview, want int64, name string) {
+		t.Helper()
+		if p.Limit == nil || *p.Limit != want {
+			t.Fatalf("%s limit=%v want %d (preview=%+v)", name, p.Limit, want, p)
+		}
+	}
+	// custom 合法 150、已用 120.6：通过且未达上限，文案给出剩余可用。
+	if p := got["customOk"]; !p.OK || p.Warn || !strings.Contains(p.Message, "剩余可用") {
+		t.Fatalf("customOk 预览不符: %+v", p)
+	} else {
+		lim(p, 150, "customOk")
+	}
+	// custom 合法 50、已用 120.6：通过但触发达上限警告。
+	if p := got["customFull"]; !p.OK || !p.Warn || !strings.Contains(p.Message, "已达新上限") {
+		t.Fatalf("customFull 预览不符: %+v", p)
+	} else {
+		lim(p, 50, "customFull")
+	}
+	// 空串不得被 Number('') 当成 0：必须校验失败、不返回 limit。
+	if p := got["customEmpty"]; p.OK || p.Limit != nil || !strings.Contains(p.Message, "请输入") {
+		t.Fatalf("customEmpty 应校验失败（空串不得当 0）: %+v", p)
+	}
+	if p := got["customBad"]; p.OK || p.Limit != nil {
+		t.Fatalf("customBad 非整数应校验失败: %+v", p)
+	}
+	for _, key := range []string{"customSpaces", "customTooBig", "customZero"} {
+		if p := got[key]; p.OK || p.Limit != nil {
+			t.Fatalf("%s 空白/越界/0 自定义应校验失败: %+v", key, p)
+		}
+	}
+	// 跟随全局默认：limit=0（后端语义），预览按全局默认值算生效上限。
+	if p := got["def"]; !p.OK || p.Warn || !strings.Contains(p.Message, "50") {
+		t.Fatalf("default 模式预览不符: %+v", p)
+	} else {
+		lim(p, 0, "def")
+	}
+	// 单号不限：limit=-1。
+	if p := got["unlim"]; !p.OK || p.Warn || !strings.Contains(p.Message, "不再设日消耗上限") {
+		t.Fatalf("unlimited 模式预览不符: %+v", p)
+	} else {
+		lim(p, -1, "unlim")
+	}
+}
+
+// TestDailyLimitModalMarkupAndWiring 新弹窗 DOM 与接线：卡片日配额块、dlVeil 弹窗控件、
+// 扫码登录 scan-box 结构；原生 prompt 设置上限的逻辑已彻底移除。
+func TestDailyLimitModalMarkupAndWiring(t *testing.T) {
+	jsBytes, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(jsBytes)
+	htmlBytes, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+
+	for _, want := range []string{
+		`id="dlVeil"`, `id="dlModeOpts"`, `id="dlCustomInput"`, `id="dlPreview"`,
+		`id="btnDlSave"`, `id="btnDlCancel"`, `id="dlDefTag"`, `id="dlErr"`,
+		`class="scan-box"`, `id="addQrBox" class="scan-frame"`, `id="addLinkFold"`,
+		`id="addQrTip"`, `id="addQrSub"`, `id="addPoll"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("index.html 缺 %q", want)
+		}
+	}
+	for _, want := range []string{
+		`function dailyLimitPreviewState(`,
+		`function openDailyLimitModal(`,
+		`function syncDlPreview(`,
+		`function closeDailyLimitModal(`,
+		`function saveDailyLimitModal(`,
+		`<div class="ac-daily`,
+		`ac-daily-src`,
+		`今日配额`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js 缺 %q", want)
+		}
+	}
+	if strings.Contains(js, `prompt('设置该账号每日消耗积分上限`) {
+		t.Error("app.js 仍包含原生 prompt 日上限设置逻辑")
+	}
+	if strings.Contains(js, `dailyLimitInput`) {
+		t.Error("app.js 仍残留旧的 dailyLimitInput 变量/流程")
 	}
 }

@@ -118,3 +118,44 @@ func TestCreditFloorPersistsAcquireRelease(t *testing.T) {
 	p.Release("poor")
 	p.Release("poor") // 幂等释放不扣成负数
 }
+
+// TestDailyCreditLimitBlocksRequests 端到端：请求记账按 usage.credit 累计到单号，
+// 达到日上限后下一次请求在选号层被拦截（不打上游）。
+func TestDailyCreditLimitBlocksRequests(t *testing.T) {
+	const sseCredit60 = "data: {\"id\":\"chatcmpl-credit60\",\"object\":\"chat.completion.chunk\",\"created\":1753600000,\"model\":\"glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":10,\"total_tokens\":20,\"credit\":60}}\n\n" +
+		"data: [DONE]\n\n"
+	var upstreamCalls int
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		upstreamCalls++
+		return 200, sseCredit60, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "uidA", AccessToken: "atA", ExpiresAt: 9999999999})
+	p.SetDailyCreditLimits(60, 60)
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	const body = `{"model":"glm-5.2","messages":[]}`
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+	if rec.Code != 200 {
+		t.Fatalf("第 1 次请求 code=%d want 200, body=%s", rec.Code, rec.Body)
+	}
+	if upstreamCalls != 1 {
+		t.Fatalf("第 1 次请求 upstreamCalls=%d want 1", upstreamCalls)
+	}
+	st, ok := p.Status("uidA")
+	if !ok {
+		t.Fatal("Status(uidA) not found")
+	}
+	if st.DailyCreditToday != 60 {
+		t.Fatalf("DailyCreditToday=%v want 60（recordAttempt 的 AddDailyCredit 埋点应累计 usage.credit）", st.DailyCreditToday)
+	}
+
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+	if rec2.Code == 200 {
+		t.Fatalf("第 2 次请求应被日上限拦截，got 200 body=%s", rec2.Body)
+	}
+	if upstreamCalls != 1 {
+		t.Errorf("第 2 次请求不应打到上游: upstreamCalls=%d want 1", upstreamCalls)
+	}
+}

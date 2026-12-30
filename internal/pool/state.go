@@ -4,6 +4,7 @@ package pool
 
 import (
 	"log"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -385,7 +386,7 @@ func (p *Pool) AvailableUIDs() []string {
 	now := time.Now()
 	uids := make([]string, 0, len(p.byUID))
 	for uid, e := range p.byUID {
-		if !e.healthy(now) {
+		if !e.healthy(now) || p.dailyLimitReachedLocked(e, now) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -406,7 +407,7 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 	now := time.Now()
 	uids := make([]string, 0, len(p.byUID))
 	for uid, e := range p.byUID {
-		if !e.healthyForModel(now, model) {
+		if !e.healthyForModel(now, model) || p.dailyLimitReachedLocked(e, now) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -431,6 +432,10 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	}
 	now := time.Now()
 	if !e.healthyForModel(now, model) {
+		return nil
+	}
+	if p.dailyLimitReachedLocked(e, now) {
+		// 日消耗达上限：返回 nil 让 handler 解绑粘性走普通轮换换号（与 credit floor 同模式）。
 		return nil
 	}
 	// 积分保底（粘性路径）：与 pick 的 floorBlocked 同判据——触底 + 收费即拦
@@ -463,7 +468,7 @@ func (p *Pool) PickByUID(uid string) *auth.Auth {
 		return nil
 	}
 	now := time.Now()
-	if !e.healthy(now) {
+	if !e.healthy(now) || p.dailyLimitReachedLocked(e, now) {
 		return nil
 	}
 	if p.inFlightFull(e) {
@@ -526,6 +531,10 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
 			// 暂停选号：退出选号候选，但照常签到 / 活跃上报 / 保活 / 刷新余额。
 			// 它与「禁用」是两种运维状态，这里分开计；要不要合并由调用方决定。
 			paused++
+		case p.dailyLimitReachedLocked(e, now):
+			// 日消耗达上限：今日不可服务，暂计入 cooling 桶以反映「今日不可用」，
+			// 与 disabled/paused 分开（不写冷却字段，跨日自然恢复）。
+			cooling++
 		case !e.healthy(now):
 			cooling++
 		default:
@@ -563,7 +572,7 @@ func (p *Pool) ServableForRealm(realm string) bool {
 		// 存在性语义：账号级 healthy，或处于模型级豁免形态（6004 单模型软冷却——
 		// 对触发模型不可用，对其他模型仍可选）。探活无请求模型上下文，取"存在可服务
 		// 模型"与 chat 实际可达性等价（issue #31 探活侧补齐）。
-		if e.healthy(now) || e.modelExempt() {
+		if !p.dailyLimitReachedLocked(e, now) && (e.healthy(now) || e.modelExempt()) {
 			return true
 		}
 	}
@@ -604,25 +613,29 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CreditsEarliestRemaining: e.creditsEarliestRemaining,
 		// 拷贝一份：List 返回后 JSON 序列化在锁外进行，不能与 NoteModelCost 的
 		// 原地扣减共享底层数组（数据竞争）。
-		CreditsExpiryBuckets: append([]ExpiryBucket(nil), e.expiryBuckets...),
-		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
-		Disabled:                 e.disabled,
-		Paused:                   e.paused,
-		SuccessCount:             e.successCount,
-		ErrTotal:                 e.errTotal,
-		CheckinDone:              e.lastCheckinDay == checkinDayString(now),
-		TokenUsage:               e.tokenUsage,
-		LastSuccessTime:          e.lastSuccess,
-		LastErrTime:              e.lastErr,
-		Until:                    e.until,
-		SoftStreak:               e.softStreak,
-		ModelCosts:               p.modelCostsStatusLocked(e, now),
-		ConsecutiveFails:         e.consecutiveFails,
-		DegradeUntil:             e.degradeUntil,
-		InFlight:                 int(e.inFlight.Load()),
-		BreakerFails:             e.fails,
-		BreakerUntil:             e.breakerUntil,
-		LatencyEwmaMs:            e.latencyEwmaMs,
+		CreditsExpiryBuckets:   append([]ExpiryBucket(nil), e.expiryBuckets...),
+		Cooling:                now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil),
+		Disabled:               e.disabled,
+		Paused:                 e.paused,
+		SuccessCount:           e.successCount,
+		ErrTotal:               e.errTotal,
+		CheckinDone:            e.lastCheckinDay == checkinDayString(now),
+		DailyCreditToday:       math.Round(p.dailySpentTodayLocked(e, now)*100) / 100,
+		DailyCreditLimit:       p.effectiveDailyLimitLocked(e),
+		DailyCreditLimitCustom: e.dailyLimitCustom,
+		DailyLimitReached:      p.dailyLimitReachedLocked(e, now),
+		TokenUsage:             e.tokenUsage,
+		LastSuccessTime:        e.lastSuccess,
+		LastErrTime:            e.lastErr,
+		Until:                  e.until,
+		SoftStreak:             e.softStreak,
+		ModelCosts:             p.modelCostsStatusLocked(e, now),
+		ConsecutiveFails:       e.consecutiveFails,
+		DegradeUntil:           e.degradeUntil,
+		InFlight:               int(e.inFlight.Load()),
+		BreakerFails:           e.fails,
+		BreakerUntil:           e.breakerUntil,
+		LatencyEwmaMs:          e.latencyEwmaMs,
 	}
 	// reason 仅在冷却/禁用中透出（issue #171）：软冷却按 until 到期恢复，
 	// 但 until/coolKind/reason 字段按设计不主动清理（NoteSuccess 注释：

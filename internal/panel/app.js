@@ -384,8 +384,9 @@ setTimeout(() => {
 
 /* ── 账号池 ───────────────────────────────────────────────────────── */
 /* ── 账号池筛选：搜索（昵称 / UID / 备注）+ 状态 + 域 ─────────────────
-   状态口径与卡片左色条一致：ok=可用、cool=冷却中（含熔断/连败降权/积分冷却）、
-   paused=已暂停选号、disabled=已禁用。筛选只影响渲染，不碰任何池状态。 */
+   状态口径与卡片左色条一致：ok=可用、dlimit=达日上限（今日积分消耗达上限）、
+   cool=冷却中（含熔断/连败降权/积分冷却）、paused=已暂停选号、disabled=已禁用。
+   筛选只影响渲染，不碰任何池状态。 */
 const accFilter = { q: '', state: '', realm: '' };
 function accCoolOf(s) {
   const bl = (new Date(s.breaker_until || 0) - Date.now()) / 1000;
@@ -395,6 +396,7 @@ function accCoolOf(s) {
 function accStateOf(s, cool) {
   if (s.disabled) return 'disabled';
   if (s.paused) return 'paused';
+  if (s.daily_limit_reached) return 'dlimit';
   return cool > 0 ? 'cool' : 'ok';
 }
 function accMatch(s) {
@@ -435,7 +437,7 @@ function accSyncChips(counts) {
 function renderAccounts(list) {
   const tb = $('accBody');
   const shown = list.filter(accMatch);
-  const counts = { '': list.length, ok: 0, cool: 0, paused: 0, disabled: 0 };
+  const counts = { '': list.length, ok: 0, dlimit: 0, cool: 0, paused: 0, disabled: 0 };
   for (const s of list) counts[accStateOf(s, accCoolOf(s).cool)]++;
   accSyncChips(counts);
   const noteEl = $('accFilterNote');
@@ -460,13 +462,15 @@ function renderAccounts(list) {
     let cls = '', tag;
     if (s.disabled) { cls = 'off'; tag = '<span class="tag bad">已禁用</span>'; }
     else if (s.paused) { cls = 'cool'; tag = '<span class="tag warn">已暂停选号</span>'; }
+    else if (s.daily_limit_reached) { cls = 'cool'; tag = '<span class="tag warn">达日上限</span>'; }
     else if (cool > 0) {
       cls = 'cool';
       const kind = bl > Math.max(s.cool_remaining_sec || 0, dg > 0 ? dg : 0) ? '熔断'
         : (dg > (s.cool_remaining_sec || 0) ? '连败降权' : (s.cool_kind === 'hard_credit' ? '积分冷却' : '限流冷却'));
       tag = '<span class="tag warn">' + kind + ' · ' + dur(cool) + '</span>';
     } else tag = '<span class="tag ok">可用</span>';
-    const note = s.reason ? '<div class="hint">' + esc(s.reason) + '</div>' : '';
+    const note = (s.reason ? '<div class="hint">' + esc(s.reason) + '</div>' : '') +
+      (s.daily_limit_reached && cool > 0 ? '<div class="hint">同时冷却中 · 剩余 ' + dur(cool) + '</div>' : '');
     const rateLimits = rateLimitRowsHtml(s.rate_limited_models, Date.now());
     const short = s.uid.length > 16 ? s.uid.slice(0, 16) + '…' : s.uid;
     // 企业版不限量：上游 limitNum == -1，网关以 credits_total=-1 透出（见 upstream
@@ -491,6 +495,30 @@ function renderAccounts(list) {
       credTip += '\n实测单价（credits/1K）：\n' + costs.map(c =>
         '  ' + c.model + '：' + (c.cost_per_1k <= 0 ? '免费' : c.cost_per_1k)).join('\n');
     }
+    // 日消耗上限：按上游 usage.credit 实扣累计（北京时间零点恢复）。
+    // dLim 是生效上限（>0 有限额、0 不限），dCustom 是单号设置原值
+    // （>0 自定义、0 跟随默认、-1 单号不限），据此渲染「日耗 x / 上限」与来源标注。
+    const dUsed = Number(s.daily_credit_today || 0);
+    const dLim = Number(s.daily_credit_limit || 0);
+    const dCustom = Number(s.daily_credit_limit_custom || 0);
+    const dLimText = dLim > 0 ? String(dLim) : '不限';
+    const dailyTip = '日配额按网关转发请求的 usage.credit 实扣积分累计（北京时间零点恢复）；达上限后夜猫子与成长任务中的模型对话也同步停发（后台自身实扣不重复计入此计数）。点下方「限额」可单独设置';
+    // 来源徽标与进度条状态：自定义 / 单号不限 / 默认；达上限或 ≥80% 用琥珀色提醒。
+    const dSrcText = dCustom > 0 ? '自定义' : (dCustom === -1 ? '单号不限' : '默认');
+    const dSrcCls = dCustom > 0 ? ' custom' : '';
+    let dStateCls = '', dPct = 0;
+    if (dLim <= 0) dStateCls = ' none';
+    else if (s.daily_limit_reached) { dStateCls = ' full'; dPct = 100; }
+    else {
+      if (dUsed / dLim >= 0.8) dStateCls = ' warn';
+      dPct = Math.round(Math.min(100, Math.max(0, dUsed / dLim * 100)) * 10) / 10;
+    }
+    const dUsedDisplay = Math.round(dUsed * 100) / 100;
+    const dailyQuotaHtml = '<div class="ac-daily' + dStateCls + '" title="' + esc(dailyTip) + '">' +
+      '<div class="ac-daily-top"><span>今日配额</span>' +
+      '<span class="vals"><b>' + dUsedDisplay + '</b> / ' + esc(dLimText) + '</span>' +
+      '<span class="ac-daily-src' + dSrcCls + '">' + dSrcText + '</span></div>' +
+      '<div class="ac-daily-bar"><i style="width:' + dPct + '%"></i></div></div>';
     // 今日积分：来自积分变动账本（每次真实查到余额与上次比对留痕），后端按本地日历日
     // 汇总成 uid → {in,out}；今天没动过的账号不在表里 → 不渲染这一行，避免噪声。
     // 悬停明细来自用量账本（逐请求 usage.credit），按模型聚合——它和余额口径的「消耗」
@@ -537,6 +565,7 @@ function renderAccounts(list) {
       (s.enterprise ? '' :
         '<button class="xs ghost" data-a="checkin" data-u="' + esc(s.uid) + '"' + (s.checkin_done ? ' title="今日已签到；点击可重新签到并刷新余额"' : '') + '>' + (s.checkin_done ? '已签' : '签到') + '</button>') +
       '<button class="xs ghost" data-a="balance" data-u="' + esc(s.uid) + '"' + (s.enterprise ? ' title="刷新企业版已分配额度（上游 get-enterprise-user-usage）"' : '') + '>' + (s.enterprise ? '额度' : '余额') + '</button>' +
+      '<button class="xs ghost" data-a="daily_limit" data-u="' + esc(s.uid) + '" title="设置今日积分消耗上限（当前 ' + esc(dLimText) + '）">限额</button>' +
       (s.enterprise ? '' :
         '<button class="xs ghost" data-a="tasks" data-u="' + esc(s.uid) + '">任务</button>') +
       (frozen ? '<button class="xs primary" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
@@ -558,6 +587,7 @@ function renderAccounts(list) {
       '</div>' +
       '<div class="ac-cred" title="' + esc(credTip) + '"><span class="n">' + cred + '</span><span class="lbl">积分</span></div>' +
       '<div class="ac-bar"><i style="width:' + pct + '%"></i></div>' +
+      dailyQuotaHtml +
       todayHtml +
       '<div class="ac-stats">' +
         '<span>成功 <b>' + (s.success_count || 0) + '</b></span>' +
@@ -669,6 +699,8 @@ $('accBody').addEventListener('click', async ev => {
   const u = b.dataset.u, a = b.dataset.a;
   if (a === 'remove' && !confirm('移除账号将删除池状态与 auths/ 下的凭证文件，且不可恢复。确认移除？')) return;
   if (a === 'disable' && !confirm('禁用后该账号不再参与选号（保号任务默认也跳过），需手动解冻才能恢复。若只是想临时让位、仍要保号，请改用「暂停选号」。确认禁用？')) return;
+  // 限额弹窗放在按钮置灰之前：点开弹窗不需要让卡片按钮进入 loading 态。
+  if (a === 'daily_limit') { openDailyLimitModal(u); return; }
   b.disabled = true;
   try {
     if (a === 'checkin') {
@@ -698,6 +730,184 @@ $('accBody').addEventListener('click', async ev => {
   } catch (e) { toast(e.message, 'err'); }
   finally { b.disabled = false; loadOverview(true); }
 });
+
+/* ── 日消耗上限设置弹窗（dl- 前缀隔离；替代原生 prompt）───────────────
+   状态语义：limit=0 跟随全局默认、limit=-1 单号不限、limit>0 自定义。
+   预览与校验抽成纯函数 dailyLimitPreviewState（不碰 DOM，便于 node/vm 单测）；
+   空串绝不被 Number('') 当成 0（修复 P2-2 空输入误设为「跟随默认」）。 */
+let dlTargetUid = null;
+let dlCtx = null;
+
+function dailyLimitPreviewState(mode, customRaw, used, curEff, defLim) {
+  const u = Math.max(0, Number(used) || 0);
+  const uText = String(Math.round(u * 100) / 100);
+  const m = String(mode == null ? '0' : mode);
+  if (m === '-1') {
+    return { limit: -1, ok: true, warn: false,
+      message: '保存后该账号不再设日消耗上限（正常参与选号；其他冷却/禁用规则不受影响）。' };
+  }
+  let limit, eff;
+  if (m === 'custom') {
+    const raw = String(customRaw == null ? '' : customRaw).trim();
+    if (raw === '') {
+      return { limit: null, ok: false, warn: false, message: '请输入 1~1000000 的整数作为每日上限。' };
+    }
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > 1000000) {
+      return { limit: null, ok: false, warn: false, message: '自定义上限需为 1~1000000 的整数。' };
+    }
+    limit = n; eff = n;
+  } else {
+    limit = 0;
+    const d = Number(defLim);
+    eff = Number.isFinite(d) && d > 0 ? d : 0;
+  }
+  if (eff <= 0) {
+    return { limit: limit, ok: true, warn: false,
+      message: '全局默认未设上限，保存后该账号不设日消耗上限（正常参与选号）。' };
+  }
+  const left = Math.round((eff - u) * 100) / 100;
+  if (u >= eff) {
+    return { limit: limit, ok: true, warn: true,
+      message: '当前今日已消耗 ' + uText + ' 积分，已达新上限 ' + eff + '。保存后今日不再参与选号（仍照常签到与刷余额），北京时间零点恢复。' };
+  }
+  return { limit: limit, ok: true, warn: false,
+    message: '保存后日上限为 ' + eff + ' 积分，今日已用 ' + uText + '，剩余可用约 ' + left + ' 积分。' };
+}
+
+function dlDefaultLimit(realm, hint) {
+  const key = realm === 'global' ? 'daily_credit_limit_global' : 'daily_credit_limit_cn';
+  const defKey = realm === 'global' ? 'global' : 'cn';
+  // 优先读 overview 透出的实时全局默认（每 5s 刷新，不要求用户先打开配置页）。
+  if (typeof overviewData !== 'undefined' && overviewData && overviewData.daily_credit_defaults
+    && overviewData.daily_credit_defaults[defKey] != null) {
+    return Number(overviewData.daily_credit_defaults[defKey]) || 0;
+  }
+  const v = cfgLoaded ? dig(cfgLoaded, ['pool', key]) : undefined;
+  if (v != null) return Number(v) || 0;
+  // 配置尚未加载时：跟随默认的账号其生效上限即全局默认（0 也准确）；
+  // 自定义/单号不限的账号无法从自身推断，退回配置默认值（CN 400 / global 50）。
+  if (hint != null) return Number(hint) || 0;
+  return realm === 'global' ? 50 : 400;
+}
+
+function dlMode() {
+  const el = document.querySelector('input[name="dlMode"]:checked');
+  return el && el.value != null ? String(el.value) : '0';
+}
+
+function syncDlPreview() {
+  const mode = dlMode();
+  const opts = document.querySelectorAll('#dlModeOpts .dl-opt');
+  if (opts && opts.forEach) opts.forEach(o => o.classList.toggle('on', (o.dataset.dlmode || '') === mode));
+  const wrap = $('dlInputWrap');
+  if (wrap) wrap.hidden = mode !== 'custom';
+  const inp = $('dlCustomInput');
+  const ctx = dlCtx || { used: 0, curEff: 0, defLim: 0 };
+  const st = dailyLimitPreviewState(mode, inp ? inp.value : '', ctx.used, ctx.curEff, ctx.defLim);
+  const pv = $('dlPreview');
+  if (pv) {
+    pv.textContent = st.message;
+    pv.classList.toggle('ok', !!st.ok && !st.warn);
+    pv.classList.toggle('warn', !!st.warn);
+  }
+  return st;
+}
+
+function openDailyLimitModal(uid) {
+  const accounts = (overviewData && overviewData.accounts) || [];
+  const s = accounts.find(x => x.uid === uid);
+  if (!s) return;
+  const realm = s.realm === 'global' ? 'global' : 'cn';
+  const dUsed = Number(s.daily_credit_today || 0);
+  const dLim = Number(s.daily_credit_limit || 0);
+  const dCustom = Number(s.daily_credit_limit_custom || 0);
+  const defLim = dlDefaultLimit(realm, dCustom === 0 ? dLim : undefined);
+  dlTargetUid = uid;
+  dlCtx = { realm, used: dUsed, curEff: dLim, defLim };
+  const sub = $('dlSubtitle');
+  if (sub) sub.textContent = (s.nickname || uid.slice(0, 8)) + ' · ' + (realm === 'global' ? 'global' : 'CN') + ' 域账号 · 按北京时间零点自动恢复';
+  const usedEl = $('dlUsedVal');
+  if (usedEl) usedEl.innerHTML = (Math.round(dUsed * 100) / 100) + '<small>积分</small>';
+  const curEl = $('dlCurLimVal');
+  if (curEl) curEl.innerHTML = dLim > 0 ? dLim + '<small>/ 天</small>' : '不限';
+  const defTag = $('dlDefTag');
+  if (defTag) defTag.textContent = defLim > 0 ? '默认 ' + defLim : '默认不限';
+  const inp = $('dlCustomInput');
+  if (inp) {
+    inp.value = dCustom > 0 ? String(dCustom)
+      : dCustom === -1 ? String(dLim > 0 ? dLim : 100)
+      : String(dLim > 0 ? dLim : (defLim > 0 ? defLim : 100));
+    inp.classList.remove('invalid');
+  }
+  const mode = dCustom > 0 ? 'custom' : (dCustom === -1 ? '-1' : '0');
+  const radio = document.querySelector('#dlModeOpts input[name="dlMode"][value="' + mode + '"]');
+  if (radio) radio.checked = true;
+  const errEl = $('dlErr');
+  if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+  syncDlPreview();
+  if ($('dlVeil')) $('dlVeil').classList.add('on');
+}
+
+function closeDailyLimitModal() {
+  dlTargetUid = null;
+  dlCtx = null;
+  if ($('dlVeil')) $('dlVeil').classList.remove('on');
+}
+
+async function saveDailyLimitModal() {
+  const uid = dlTargetUid;
+  if (!uid) return;
+  const errEl = $('dlErr');
+  const inp = $('dlCustomInput');
+  const mode = dlMode();
+  const ctx = dlCtx || { used: 0, curEff: 0, defLim: 0 };
+  const st = dailyLimitPreviewState(mode, inp ? inp.value : '', ctx.used, ctx.curEff, ctx.defLim);
+  if (!st.ok || st.limit == null) {
+    if (errEl) { errEl.textContent = st.message; errEl.hidden = false; }
+    if (inp && mode === 'custom') { inp.classList.add('invalid'); inp.focus(); }
+    return;
+  }
+  if (inp) inp.classList.remove('invalid');
+  if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+  const btn = $('btnDlSave');
+  if (btn) btn.disabled = true;
+  try {
+    // 变量名沿用 u：前端接线测试按 `encodeURIComponent(u) + '/daily_limit'` 断言路径。
+    const u = uid;
+    await api('accounts/' + encodeURIComponent(u) + '/daily_limit', { method: 'POST', body: JSON.stringify({ limit: st.limit }) });
+    const limit = st.limit;
+    closeDailyLimitModal();
+    toast(limit === 0 ? '已恢复跟随全局默认上限' : limit === -1 ? '已关闭该账号日上限（不限）' : '日消耗上限已设为 ' + limit + ' 积分', 'ok');
+    await loadOverview(true);
+  } catch (e) {
+    if (errEl) { errEl.textContent = e.message; errEl.hidden = false; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+if ($('btnDlCancel')) $('btnDlCancel').onclick = closeDailyLimitModal;
+if ($('btnDlSave')) $('btnDlSave').onclick = saveDailyLimitModal;
+document.querySelectorAll('input[name="dlMode"]').forEach(r => {
+  r.addEventListener('change', () => {
+    const errEl = $('dlErr'); if (errEl) errEl.hidden = true;
+    syncDlPreview();
+  });
+});
+if ($('dlCustomInput')) {
+  $('dlCustomInput').addEventListener('input', () => {
+    const r = document.querySelector('#dlModeOpts input[name="dlMode"][value="custom"]');
+    if (r && !r.checked) r.checked = true;
+    const inp = $('dlCustomInput'); if (inp) inp.classList.remove('invalid');
+    const errEl = $('dlErr'); if (errEl) errEl.hidden = true;
+    syncDlPreview();
+  });
+  $('dlCustomInput').addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); saveDailyLimitModal(); }
+  });
+}
+if ($('dlVeil')) $('dlVeil').addEventListener('click', ev => { if (ev.target === $('dlVeil')) closeDailyLimitModal(); });
 
 /* 筛选栏：输入 / 切换即重渲染——数据用最近一次 overview 快照，不发请求。 */
 function accRerender() { renderAccounts((overviewData && overviewData.accounts) || []); }
@@ -1296,6 +1506,7 @@ const CFG_MAP = {
   cost_explore_interval: ['pool', 'cost_explore_interval'],
   fallback_probe_window: ['pool', 'fallback_probe_window'],
   credit_floor: ['pool', 'credit_floor'],
+  daily_credit_limit_cn: ['pool', 'daily_credit_limit_cn'], daily_credit_limit_global: ['pool', 'daily_credit_limit_global'],
   prefer_expiring: ['pool', 'prefer_expiring'], expiring_soon: ['pool', 'expiring_soon'],
   soft_rate: ['cooldown', 'soft_rate'], soft_rate_max: ['cooldown', 'soft_rate_max'],
   breaker_cooldown: ['pool', 'breaker_cooldown'], breaker_cooldown_max: ['pool', 'breaker_cooldown_max'],
@@ -1437,6 +1648,7 @@ function openAdd() {
   $('addLoad').hidden = true; $('addReady').hidden = true;
   $('addDone').hidden = true; $('addErr').hidden = true;
   $('importDone').hidden = true; $('importErr').hidden = true;
+  if ($('addLinkFold')) $('addLinkFold').open = false;
   $('addQr').innerHTML = ''; $('addQrBox').hidden = true;
   $('btnCopyUrl').hidden = true; $('btnOpenUrl').hidden = true;
   $('btnStartLogin').hidden = false; $('btnStartLogin').disabled = false;
@@ -1459,8 +1671,15 @@ function startAddLogin() {
     loginState = r.state;
     $('addUrl').textContent = r.url;
     $('addQrTip').textContent = r.realm === 'global'
-      ? '手机扫码或在手机浏览器打开链接登录（邮箱/验证码/SSO）'
-      : '微信 / 企业微信扫码授权，或打开下方链接';
+      ? '扫码或手机浏览器打开链接登录'
+      : '微信 / 企业微信扫码授权';
+    if ($('addQrSub')) {
+      $('addQrSub').textContent = r.realm === 'global'
+        ? '支持邮箱 / 验证码 / SSO 登录'
+        : '用微信扫码后确认授权，或展开下方链接在浏览器登录';
+    }
+    if ($('addLinkFold')) $('addLinkFold').open = false;
+    if ($('addRealmShown')) $('addRealmShown').textContent = '当前站点：' + (r.realm === 'global' ? '国际版 Global' : '国内版 CN');
     try {
       $('addQr').innerHTML = qrSVG(qrMatrix(r.url), 220);
       $('addQrBox').hidden = false;
@@ -1503,7 +1722,7 @@ async function pollLogin() {
     $('addErr').textContent = e.message + '（会话已结束或过期；若刚扫码成功，请关闭窗口刷新列表确认）';
   }
 }
-function closeAdd() { stopPoll(); loginState = null; $('addQr').innerHTML = ''; $('addQrBox').hidden = true; $('addVeil').classList.remove('on'); }
+function closeAdd() { stopPoll(); loginState = null; $('addQr').innerHTML = ''; $('addQrBox').hidden = true; if ($('addLinkFold')) $('addLinkFold').open = false; $('addVeil').classList.remove('on'); }
 $('btnCloseAdd').onclick = closeAdd;
 $('btnStartLogin').onclick = startAddLogin;
 $('btnOpenUrl').onclick = () => open($('addUrl').textContent, '_blank');

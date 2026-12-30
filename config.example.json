@@ -114,6 +114,8 @@
     "cost_explore_interval": "30m",
     "fallback_probe_window": "30s",
     "credit_floor": 100,
+    "daily_credit_limit_cn": 400,
+    "daily_credit_limit_global": 50,
     "cross_domain_fallback": false,
     "latency_aware_enabled": false
   },

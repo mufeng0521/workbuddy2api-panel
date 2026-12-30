@@ -33,7 +33,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.14.0-panel"
+const appVersion = "1.15.0-panel"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -100,10 +100,11 @@ func main() {
 	p.SetMaxInFlight(cfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(cfg.Pool.MaxInFlightGlobal) // global 域 WAF 风控分档（P1-1）
 	p.SetDegrade(cfg.Pool.DegradeThreshold, cfg.DegradeCooldownDur, cfg.DegradeCooldownMaxD)
-	p.SetSoftRateMax(cfg.SoftRateMaxDur)                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
-	p.SetFallbackProbeWindow(cfg.FallbackProbeWindowDur) // 全冷却兜底探测窗口（默认 30s）
-	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
-	p.SetCreditFloor(cfg.Pool.CreditFloor)               // 积分保底（默认 0 = 关闭）
+	p.SetSoftRateMax(cfg.SoftRateMaxDur)                                                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+	p.SetFallbackProbeWindow(cfg.FallbackProbeWindowDur)                                 // 全冷却兜底探测窗口（默认 30s）
+	p.SetCostExploreInterval(cfg.CostExploreIntervalDur)                                 // costTier 探索窗口（issue #136，默认 30m；0 关停）
+	p.SetCreditFloor(cfg.Pool.CreditFloor)                                               // 积分保底（默认 0 = 关闭）
+	p.SetDailyCreditLimits(cfg.Pool.DailyCreditLimitCN, cfg.Pool.DailyCreditLimitGlobal) // 默认日消耗积分上限（CN 400 / global 50，0 = 不限默认）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
 	p.SetCrossDomainFallback(cfg.Pool.CrossDomainFallback) // 裸名跨域回退（issue #135，默认关闭）
@@ -589,9 +590,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
 	p.SetDegrade(newCfg.Pool.DegradeThreshold, newCfg.DegradeCooldownDur, newCfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
-	p.SetFallbackProbeWindow(newCfg.FallbackProbeWindowDur) // 兜底探测窗口热生效
-	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
-	p.SetCreditFloor(newCfg.Pool.CreditFloor)               // 积分保底热生效（0 = 关闭）
+	p.SetFallbackProbeWindow(newCfg.FallbackProbeWindowDur)                                    // 兜底探测窗口热生效
+	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur)                                    // costTier 探索窗口热生效（0 关停）
+	p.SetCreditFloor(newCfg.Pool.CreditFloor)                                                  // 积分保底热生效（0 = 关闭）
+	p.SetDailyCreditLimits(newCfg.Pool.DailyCreditLimitCN, newCfg.Pool.DailyCreditLimitGlobal) // 日消耗上限默认值热生效
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
 	p.SetCrossDomainFallback(newCfg.Pool.CrossDomainFallback) // 裸名跨域回退热生效（issue #135）

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -270,5 +271,125 @@ func TestTaskSweepSkipsBusyAccount(t *testing.T) {
 	st = p.RunTaskSweepOnce()
 	if st.Skipped != 0 || st.Claimed != 1 {
 		t.Errorf("解锁后 stats = %+v, want skipped=0 claimed=1", st)
+	}
+}
+
+// TestGrowthQueueSkipsChatTasksWhenDailyLimitReached 成长任务队列日上限门控：
+// 账号已达当日消耗上限时，真实模型对话项（Model_chat_GLM5.2 → ChatStream）必须
+// 标 skipped 且上游 /v2/chat/completions 零调用；同时非真实对话项（chat_5 纯事件
+// 上报，不消耗积分）照常执行（日上限是防积分超支，不是停掉全部任务）。
+// 解除限制后重跑同一队列，对话项不再以「日消耗上限」跳过并真正发起对话请求，
+// 证明断言具备判别力（非恒定跳过/构造失效）。
+func TestGrowthQueueSkipsChatTasksWhenDailyLimitReached(t *testing.T) {
+	oldReportGap, oldClaimPollGap := reportGap, claimPollGap
+	reportGap, claimPollGap = 0, 0
+	t.Cleanup(func() { reportGap, claimPollGap = oldReportGap, oldClaimPollGap })
+
+	var chatCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			chatCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"2\"}}]}\n\ndata: [DONE]\n\n"))
+		case r.URL.Path == "/v2/activity/growth/tasks":
+			// 两个待办：真实模型对话项 + 纯事件上报项（不消耗真实积分）。
+			w.Write([]byte(sweepTasksBody([]map[string]any{
+				sweepTask("Model_chat_GLM5.2", 1, 0, "accepted", nil),
+				sweepTask("chat_5", 5, 0, "accepted", nil),
+			})))
+		default:
+			w.Write([]byte(`{"code":0,"msg":"OK","data":{}}`))
+		}
+	}))
+	defer srv.Close()
+
+	pl := pool.New("")
+	pl.Add(&auth.Auth{UID: "u-full", Domain: "www.codebuddy.cn", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	if !pl.SetDailyCreditLimit("u-full", 10) {
+		t.Fatal("SetDailyCreditLimit(u-full, 10) = false")
+	}
+	pl.AddDailyCredit("u-full", 10)
+	if st, _ := pl.Status("u-full"); !st.DailyLimitReached {
+		t.Fatalf("前置：u-full 应已达日上限: %+v", st)
+	}
+
+	p := New(Config{Pool: pl, Upstream: &upstream.Client{
+		HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL,
+	}})
+
+	waitQueueIdle := func() {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			q := p.queue()
+			q.mu.Lock()
+			running := q.running
+			q.mu.Unlock()
+			if !running {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("队列未在超时内结束")
+	}
+	queueItems := func() []queueItem {
+		q := p.queue()
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return append([]queueItem(nil), q.items...)
+	}
+	findItem := func(items []queueItem, code string) *queueItem {
+		for i := range items {
+			if items[i].Code == code {
+				return &items[i]
+			}
+		}
+		return nil
+	}
+
+	// 第一轮：u-full 已达日上限 → 对话项 skipped，chat_5 照常执行。
+	started, _, _, msg := p.startGrowthQueue(1, true)
+	if !started {
+		t.Fatalf("队列未启动: %s", msg)
+	}
+	waitQueueIdle()
+	if got := chatCalls.Load(); got != 0 {
+		t.Fatalf("达日上限时不应发起 /v2/chat/completions，got %d", got)
+	}
+	items := queueItems()
+	chatItem := findItem(items, "Model_chat_GLM5.2")
+	if chatItem == nil {
+		t.Fatalf("队列缺少 Model_chat_GLM5.2 项: %+v", items)
+	}
+	if chatItem.Status != "skipped" || !strings.Contains(chatItem.Message, "日消耗上限") {
+		t.Fatalf("达日上限的模型对话项应 skipped 且原因含「日消耗上限」，得到 %+v", *chatItem)
+	}
+	reportItem := findItem(items, "chat_5")
+	if reportItem == nil {
+		t.Fatalf("队列缺少 chat_5 项: %+v", items)
+	}
+	if reportItem.Status == "skipped" {
+		t.Fatalf("非对话类事件上报项不应被日上限跳过: %+v", *reportItem)
+	}
+
+	// 第二轮：解除日上限 → 同一对话项不再因日上限跳过，且真正发起 chat 请求。
+	if !pl.SetDailyCreditLimit("u-full", -1) {
+		t.Fatal("SetDailyCreditLimit(u-full, -1) = false")
+	}
+	started, _, _, msg = p.startGrowthQueue(1, true)
+	if !started {
+		t.Fatalf("解除上限后队列未启动: %s", msg)
+	}
+	waitQueueIdle()
+	if got := chatCalls.Load(); got == 0 {
+		t.Fatal("解除日上限后应真正发起 /v2/chat/completions，got 0")
+	}
+	chatItem2 := findItem(queueItems(), "Model_chat_GLM5.2")
+	if chatItem2 == nil {
+		t.Fatal("解除上限后队列缺少 Model_chat_GLM5.2 项")
+	}
+	if chatItem2.Status == "skipped" || strings.Contains(chatItem2.Message, "日消耗上限") {
+		t.Fatalf("解除日上限后不应再按日上限跳过: %+v", *chatItem2)
 	}
 }

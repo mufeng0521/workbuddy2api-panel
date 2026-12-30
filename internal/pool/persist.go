@@ -169,6 +169,19 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			sessionDeadFails:         s.SessionDeadFails,
 			consecutiveFails:         s.ConsecutiveFails,
 		}
+		// 日消耗上限：自定义值清洗（< -1 非法钳为 0 跟随默认）；当日消耗只恢复
+		// 同一北京时间自然日的快照（跨日自然清零，旧日数据不落盘也不恢复）。
+		dailyLimitCustom := s.DailyLimitCustom
+		if dailyLimitCustom < -1 {
+			dailyLimitCustom = 0
+		}
+		e.dailyLimitCustom = dailyLimitCustom
+		if s.DailyDay != "" && s.DailyDay == checkinDayString(now) {
+			e.dailyDay = s.DailyDay
+			if s.DailySpent > 0 {
+				e.dailySpent = s.DailySpent
+			}
+		}
 		// 到期快照按当前时刻惰性清洗：已过期、零剩余或超出总余额的脏数据不恢复。
 		if e.creditsExpiring < 0 {
 			e.creditsExpiring = 0
@@ -339,6 +352,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			LastSuccess:              e.lastSuccess,
 			LastErr:                  e.lastErr,
 			LastCheckinDay:           e.lastCheckinDay,
+			DailyLimitCustom:         e.dailyLimitCustom,
 			TokenUsage:               e.tokenUsage,
 			SoftStreak:               e.softStreak,
 			SessionDeadFails:         e.sessionDeadFails,
@@ -347,6 +361,11 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			CreditsEarliestExpiry:    e.creditsEarliestExpiry,
 			CreditsEarliestRemaining: e.creditsEarliestRemaining,
 			CreditsExpiryBuckets:     append([]ExpiryBucket(nil), e.expiryBuckets...),
+		}
+		// 日消耗：仅当日（北京时间自然日）的累计才落盘，昨天的消耗不写成今日状态。
+		if e.dailyDay != "" && e.dailyDay == checkinDayString(now) {
+			s.DailyDay = e.dailyDay
+			s.DailySpent = e.dailySpent
 		}
 		// 熔断截止：仅未过期才落盘（指针 nil 才能被 omitempty 真省略）。
 		if !e.breakerUntil.IsZero() && now.Before(e.breakerUntil) {
